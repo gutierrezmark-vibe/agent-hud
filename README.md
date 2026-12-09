@@ -1,0 +1,63 @@
+# AgentHUD
+
+A native macOS HUD that shows what every Claude Code session on your Mac is doing, live. It warns you
+(on screen and out loud) before Claude takes your mouse and keyboard, and shows your context window,
+plan limits, cost and cache state.
+
+Everything is local and **costs no tokens**. Activity comes from Claude Code **hooks**. Usage numbers
+come from a small Claude Code mod (`agent-hud-usage`) that forwards the reading Claude Code already has.
+Speech comes from **Kokoro**, an open-source voice model that runs on your Mac.
+
+## Install
+
+The only requirement is the Swift toolchain (`xcode-select --install`). The voice also needs
+[uv](https://docs.astral.sh/uv/) or Python 3.10+; without them it falls back to the macOS voice.
+
+```bash
+git clone https://github.com/gutierrezmark-vibe/agent-hud.git ~/agent-hud
+cd ~/agent-hud
+scripts/install.sh --login
+```
+
+This builds the app into `~/Applications`, installs the hooks and the usage mod into
+`~/.claude/settings.json` (backed up to `~/.claude/backups/` first), downloads the Kokoro voice (~336 MB),
+and starts AgentHUD at login. Restart any open Claude Code sessions afterwards.
+
+Options: `--no-voice` skips the voice download. Remove everything with `scripts/uninstall.sh`.
+Keep the clone where it is: the usage mod loads from it.
+
+## What it shows
+| State | Meaning |
+|---|---|
+| THINKING | Claude is generating (no tool running) |
+| WORKING | A tool is running (Bash, Edit, Agent…) |
+| WATCHING SCREEN / BROWSING / OPERATING APP | Screenshots, browser tools, background app control |
+| TAKING CONTROL | Claude asked for the screen; countdown running |
+| IN CONTROL | Claude is driving the mouse/keyboard (holds 20 s after its last action) |
+| NEEDS YOU | Permission prompt, question, approval dialog |
+| DONE / ERROR | Turn finished / failed |
+
+- **Sessions:** current tool, your last prompt, Claude's last reply, subagents, context bar (tokens vs. auto-compact point), model and effort, cost, and prompt-cache warm/cold.
+- **Live telemetry:** one panel per session and per running subagent.
+- **Top bar:** the status, session/subagent/event counts, and 5-hour and weekly limit gauges.
+- **Reactor:** size, glow and motion sliders, plus an off switch.
+- **Voice:** choice of voice, speed, and which events are spoken (screen, needs you, done, summaries, errors, subagents).
+
+## Screen guard
+Before Claude's first mouse/keyboard action, or after you touch the mouse between its actions, the app
+holds that action. You get an amber screen-edge glow, a countdown panel, a sound and a spoken warning.
+While you're using the mouse or keyboard, the countdown resets. **GO NOW** lets the action through.
+**BLOCK**, or 30 s of you still working, denies it with a message telling Claude to ask first.
+If an action never reports back (you pressed Esc, say), the screen is released after 60 s.
+The overlay is excluded from screen capture, so Claude's screenshots don't see it.
+
+## Controls
+- **Menu bar:** the ◆ shows the global state. Its menu opens the HUD (also at http://127.0.0.1:47823) and toggles the guard, countdown, edge glow, pop-ups, sounds, voice and always-on-top.
+- **HUD window:** drag it by its top bar. **Window → Always on Top** is ⇧⌘T.
+- `scripts/demo.sh` plays a fake session, including a takeover countdown.
+
+If the app isn't running, the hook gives up in about 10 ms and Claude carries on normally.
+
+## Third-party
+- three.js (MIT), vendored in `web/vendor`.
+- Kokoro-82M (Apache 2.0) via [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) (MIT). The model is downloaded at install, not stored in this repo.

@@ -1,0 +1,7 @@
+.build/
+dist/
+*.part
+__pycache__/
+.DS_Store
+.claude-plugin/types/
+mod/*/.claude-plugin/types/

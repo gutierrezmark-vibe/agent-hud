@@ -1,0 +1,7 @@
+{
+  "name": "agent-hud",
+  "owner": { "name": "gutierrezmark-vibe" },
+  "plugins": [
+    { "name": "agent-hud-usage", "source": "./mod/agent-hud-usage", "description": "Sends context, plan-limit, cost and cache readings to the local AgentHUD app (no tokens)" }
+  ]
+}

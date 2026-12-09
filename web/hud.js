@@ -1,0 +1,716 @@
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ───────────────────────── palette ─────────────────────────
+const PHASE = {
+  idle:       { c: '#5fb6cc', e: 0.25, label: 'Standing by' },
+  thinking:   { c: '#4de8ff', e: 1.0,  label: 'Reasoning' },
+  working:    { c: '#ffb02e', e: 0.85, label: 'Running tools' },
+  observing:  { c: '#7cf3ff', e: 0.7,  label: 'Looking at the screen' },
+  browsing:   { c: '#b48cff', e: 0.8,  label: 'Driving the browser' },
+  operating:  { c: '#c77dff', e: 0.9,  label: 'Operating an app in the background' },
+  arming:     { c: '#ff8a1f', e: 2.2,  label: 'Requesting the screen' },
+  control:    { c: '#ff3b30', e: 1.5,  label: 'Controlling your mouse & keyboard' },
+  waiting:    { c: '#ff4fd8', e: 0.35, label: 'Waiting on you' },
+  compacting: { c: '#6aa8ff', e: 1.2,  label: 'Compacting context' },
+  done:       { c: '#4dff9e', e: 0.3,  label: 'Task complete' },
+  error:      { c: '#ff3b30', e: 0.5,  label: 'Turn failed' },
+  ended:      { c: '#56707a', e: 0.1,  label: 'Offline' },
+};
+const KIND = {
+  takeover: '#ff3b30', appControl: '#c77dff', observe: '#7cf3ff', release: '#4dff9e', access: '#ff4fd8',
+  browser: '#b48cff', agent: '#9d7bff', ask: '#ff4fd8', plan: '#ff4fd8', shell: '#ffb02e', edit: '#ffd166',
+  read: '#8ecae6', search: '#4de8ff', web: '#4cc9f0', skill: '#a0ff6b', mcp: '#2ee6c5', other: '#8aa4ad',
+};
+const EVC = {
+  PROMPT: '#ffffff', DONE: '#4dff9e', ASK: '#ff4fd8', NOTE: '#ff4fd8', ARMING: '#ff8a1f', CONTROL: '#ff3b30',
+  RELEASED: '#4dff9e', BLOCKED: '#ff3b30', FAIL: '#ff3b30', DENIED: '#ff3b30', 'AGENT+': '#b48cff', 'AGENT✓': '#4dff9e',
+  START: '#4de8ff', END: '#56707a', COMPACT: '#6aa8ff', EVENT: '#8aa4ad',
+};
+
+// ───────────────────────── state ─────────────────────────
+let snap = null;
+const RC = Object.assign({ size: 100, glow: 100, motion: 100, off: false }, JSON.parse(localStorage.getItem('reactor') || '{}'));
+let rightShift = 0;
+let feedItems = [];
+let clockSkew = 0;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const now = () => Date.now() + clockSkew;
+const dur = (ms) => {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+};
+const hhmmss = (t) => new Date(t).toTimeString().slice(0, 8);
+
+// ───────────────────────── 3D scene ─────────────────────────
+const canvas = $('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0x02070b, 1);
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x02070b, 0.03);
+const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 200);
+camera.position.set(0, 1.1, 10.5);
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.8, 0.45, 0.12);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+const tinted = [];          // materials that follow the phase colour
+const accent = new THREE.Color(PHASE.idle.c);
+const target = new THREE.Color(PHASE.idle.c);
+const white = new THREE.Color('#cfefff');
+function mat(color, opacity, follow = true) {
+  const m = new THREE.MeshBasicMaterial({ color, transparent: true, opacity, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false });
+  if (follow) tinted.push({ m, mix: 1 });
+  return m;
+}
+function lineMat(color, opacity, follow = true, mix = 1) {
+  const m = new THREE.LineBasicMaterial({ color, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false });
+  if (follow) tinted.push({ m, mix });
+  return m;
+}
+
+const rig = new THREE.Group();          // tilted reactor
+rig.rotation.x = -0.42;
+scene.add(rig);
+
+function arcRing(r, w, segs, gap, opacity, follow = true) {
+  const g = new THREE.Group();
+  const step = (Math.PI * 2) / segs;
+  const m = mat(follow ? accent : white, opacity, follow);
+  for (let i = 0; i < segs; i++) g.add(new THREE.Mesh(new THREE.RingGeometry(r, r + w, 24, 1, i * step, step * (1 - gap)), m));
+  return g;
+}
+function tickRing(r, n, len, opacity, every = 5) {
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2, l = i % every === 0 ? len * 2.2 : len;
+    pts.push(Math.cos(a) * r, Math.sin(a) * r, 0, Math.cos(a) * (r + l), Math.sin(a) * (r + l), 0);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  return new THREE.LineSegments(geo, lineMat(accent, opacity, true, 0.7));
+}
+function circle(r, opacity, follow = true, mix = 1) {
+  const pts = [];
+  for (let i = 0; i <= 256; i++) { const a = (i / 256) * Math.PI * 2; pts.push(new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, 0)); }
+  return new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat(follow ? accent : white, opacity, follow, mix));
+}
+
+// core
+const coreGlow = new THREE.Mesh(new THREE.SphereGeometry(0.34, 32, 32), mat(accent, 0.8));
+const coreShell = new THREE.Mesh(new THREE.IcosahedronGeometry(0.78, 1), new THREE.MeshBasicMaterial({ color: accent, wireframe: true, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending }));
+tinted.push({ m: coreShell.material, mix: 1 });
+const coreCage = new THREE.Mesh(new THREE.IcosahedronGeometry(1.02, 0), new THREE.MeshBasicMaterial({ color: white, wireframe: true, transparent: true, opacity: 0.12, blending: THREE.AdditiveBlending }));
+scene.add(coreGlow, coreShell, coreCage);
+
+// rings (each: [object, base speed])
+const rings = [
+  [arcRing(1.35, 0.05, 3, 0.18, 0.85), 0.6],
+  [arcRing(1.55, 0.015, 48, 0.45, 0.6), -0.25],
+  [tickRing(1.78, 120, 0.06, 0.55), 0.08],
+  [arcRing(2.05, 0.11, 7, 0.35, 0.35), -0.35],
+  [circle(2.32, 0.35), 0],
+  [arcRing(2.45, 0.025, 2, 0.55, 0.9), 0.9],
+  [tickRing(2.75, 72, 0.1, 0.35, 6), -0.05],
+  [arcRing(3.05, 0.012, 90, 0.5, 0.35, false), 0.12],
+  [circle(3.4, 0.16, false), 0],
+  [arcRing(3.55, 0.06, 4, 0.7, 0.4), -0.18],
+];
+rings.forEach(([o]) => rig.add(o));
+
+// gyroscope rings for "thinking"
+const gyros = [0, 1, 2].map((i) => {
+  const g = circle(1.15 + i * 0.08, 0.5);
+  g.rotation.set(Math.PI / 2 * (i === 1 ? 1 : 0.3), i * 1.1, 0);
+  scene.add(g);
+  return g;
+});
+
+// floor grid
+const polar = new THREE.PolarGridHelper(9, 24, 12, 96, 0x0b3a4a, 0x0b3a4a);
+polar.position.y = -2.6;
+polar.material.transparent = true; polar.material.opacity = 0.5;
+scene.add(polar);
+
+// particle field
+function makeField(n, rMin, rMax, flat, size, opacity) {
+  const pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const r = rMin + Math.pow(Math.random(), 0.8) * (rMax - rMin);
+    const a = Math.random() * Math.PI * 2;
+    const y = (Math.random() - 0.5) * flat * (1 - (r - rMin) / (rMax - rMin + 0.01) * 0.5);
+    pos.set([Math.cos(a) * r, y, Math.sin(a) * r], i * 3);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const m = new THREE.PointsMaterial({ color: accent, size, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true });
+  tinted.push({ m, mix: 0.6 });
+  return new THREE.Points(geo, m);
+}
+const galaxy = makeField(2600, 1.4, 8.5, 0.9, 0.035, 0.75);
+const halo = makeField(900, 0.9, 1.3, 2.2, 0.03, 0.9);
+scene.add(galaxy, halo);
+
+// comets + shockwaves
+const comets = [];
+const waves = [];
+const cometGeo = new THREE.SphereGeometry(0.05, 8, 8);
+function spawnComet(color) {
+  const a = Math.random() * Math.PI * 2;
+  const from = new THREE.Vector3(Math.cos(a) * 7.5, (Math.random() - 0.3) * 3, Math.sin(a) * 4 - 1);
+  const mid = from.clone().multiplyScalar(0.45).add(new THREE.Vector3(0, 1.4, 0));
+  const curve = new THREE.QuadraticBezierCurve3(from, mid, new THREE.Vector3());
+  const m = new THREE.MeshBasicMaterial({ color, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+  const head = new THREE.Mesh(cometGeo, m);
+  const trailPts = curve.getPoints(40);
+  const trail = new THREE.Line(new THREE.BufferGeometry().setFromPoints(trailPts), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0, blending: THREE.AdditiveBlending }));
+  trail.geometry.setDrawRange(0, 0);
+  scene.add(head, trail);
+  comets.push({ head, trail, curve, t: 0, color, speed: 0.9 + Math.random() * 0.4 });
+  if (comets.length > 40) killComet(comets.shift());
+}
+function killComet(c) { scene.remove(c.head, c.trail); c.head.material.dispose(); c.trail.geometry.dispose(); c.trail.material.dispose(); }
+function spawnWave(color, big = false) {
+  const m = new THREE.Mesh(new THREE.RingGeometry(0.98, 1, 96), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false }));
+  rig.add(m);
+  waves.push({ m, t: 0, max: big ? 6 : 3.8 });
+}
+
+// session nodes + subagent satellites
+const nodes = new Map();   // key -> {group, mesh, ring, color, born, gone}
+const nodeGeo = new THREE.OctahedronGeometry(0.16, 0);
+const satGeo = new THREE.OctahedronGeometry(0.08, 0);
+function upsertNode(key, color, isAgent) {
+  let n = nodes.get(key);
+  if (!n) {
+    const mesh = new THREE.Mesh(isAgent ? satGeo : nodeGeo, new THREE.MeshBasicMaterial({ color, wireframe: !isAgent, transparent: true, blending: THREE.AdditiveBlending }));
+    const glow = new THREE.Mesh(new THREE.SphereGeometry(isAgent ? 0.045 : 0.07, 12, 12), new THREE.MeshBasicMaterial({ color, transparent: true, blending: THREE.AdditiveBlending }));
+    const g = new THREE.Group(); g.add(mesh, glow);
+    scene.add(g);
+    n = { g, mesh, glow, color: new THREE.Color(color), isAgent, phase: Math.random() * Math.PI * 2, alive: true, fade: 1 };
+    nodes.set(key, n);
+    spawnWave(color);
+  }
+  n.color.set(color); n.alive = true;
+  return n;
+}
+
+let energy = PHASE.idle.e;
+let targetEnergy = energy;
+let mx = 0, my = 0;
+addEventListener('pointermove', (e) => { mx = e.clientX / innerWidth - 0.5; my = e.clientY / innerHeight - 0.5; });
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  composer.setSize(w, h);
+  bloom.setSize(w, h);
+  camera.aspect = w / h;
+  // Center the reactor in the free area between the top bar and the bottom panels.
+  const shift = (232 + 14 - 64) / 2 + 40;
+  camera.setViewOffset(w, h, rightShift / 2, shift, w, h);
+  camera.zoom = RC.size / 100;
+  camera.updateProjectionMatrix();
+  sizeCanvas($('lanes')); sizeCanvas($('spark'));
+}
+addEventListener('resize', resize);
+
+const clock = new THREE.Clock();
+let mt = 0;
+function frame() {
+  if (RC.off) { clock.getDelta(); setTimeout(() => requestAnimationFrame(frame), 250); return; }
+  const rdt = Math.min(clock.getDelta(), 0.05);
+  const dt = rdt * (RC.motion / 100);       // animation time follows the MOTION slider
+  mt += dt;
+  const t = mt;
+  energy += (targetEnergy - energy) * Math.min(1, rdt * 2.5);
+  accent.lerp(target, Math.min(1, rdt * 3));
+  for (const { m, mix } of tinted) {
+    if (m.color !== accent) m.color.copy(white).lerp(accent, mix);
+  }
+  const ph = snap?.phase ?? 'idle';
+  const e = energy;
+  rings.forEach(([o, s], i) => { o.rotation.z += dt * s * (0.35 + e * 1.4) * (ph === 'arming' && i % 2 ? -2 : 1); });
+  coreShell.rotation.x += dt * 0.3 * (0.5 + e); coreShell.rotation.y += dt * 0.45 * (0.5 + e);
+  coreCage.rotation.y -= dt * 0.15 * (0.5 + e); coreCage.rotation.z += dt * 0.05;
+  const beat = ph === 'waiting' ? 0.5 + 0.5 * Math.sin(t * 2.2) : ph === 'arming' ? 0.5 + 0.5 * Math.sin(t * 16) : ph === 'control' ? 0.5 + 0.5 * Math.sin(t * 7) : 0.5 + 0.5 * Math.sin(t * (1.5 + e * 3));
+  coreGlow.scale.setScalar(0.85 + beat * 0.25 * (0.4 + e * 0.5));
+  coreGlow.material.opacity = 0.55 + beat * 0.45;
+  gyros.forEach((g, i) => {
+    const on = ph === 'thinking' || ph === 'compacting' ? 1 : ph === 'arming' ? 1 : 0.0;
+    g.material.opacity += ((on ? 0.55 : 0.0) - g.material.opacity) * dt * 3;
+    g.rotation.x += dt * (0.8 + i * 0.4) * (0.4 + e); g.rotation.y += dt * (0.5 - i * 0.3) * (0.4 + e);
+  });
+  galaxy.rotation.y += dt * 0.03 * (0.3 + e);
+  halo.rotation.y -= dt * 0.4 * (0.3 + e); halo.rotation.x += dt * 0.1;
+  bloom.strength = (0.62 + e * 0.22 + (ph === 'arming' ? beat * 0.8 : 0)) * (RC.glow / 100);
+
+  for (let i = comets.length - 1; i >= 0; i--) {
+    const c = comets[i];
+    c.t += dt * c.speed;
+    const k = Math.min(1, c.t);
+    c.head.position.copy(c.curve.getPoint(k));
+    const n = Math.floor(k * 40);
+    c.trail.geometry.setDrawRange(Math.max(0, n - 14), Math.min(14, n));
+    c.trail.material.opacity = 0.8 * (1 - k * 0.5);
+    if (k >= 1) { spawnWave(c.color); killComet(c); comets.splice(i, 1); }
+  }
+  for (let i = waves.length - 1; i >= 0; i--) {
+    const w = waves[i];
+    w.t += dt * 1.4;
+    const s = 1.2 + w.t * w.max;
+    w.m.scale.setScalar(s);
+    w.m.material.opacity = Math.max(0, 0.8 * (1 - w.t));
+    if (w.t >= 1) { rig.remove(w.m); w.m.geometry.dispose(); w.m.material.dispose(); waves.splice(i, 1); }
+  }
+  // orbiting session nodes / satellites
+  let si = 0, ai = 0;
+  for (const [key, n] of nodes) {
+    n.fade += ((n.alive ? 1 : 0) - n.fade) * dt * 2;
+    if (!n.alive && n.fade < 0.02) { scene.remove(n.g); nodes.delete(key); continue; }
+    const r = n.isAgent ? 1.9 + (ai++ % 4) * 0.18 : 4.15;
+    const sp = n.isAgent ? 0.6 : 0.12;
+    n.phase += dt * sp * (0.4 + e);
+    const a = n.phase + (n.isAgent ? 0 : si++ * 2.1);
+    const p = new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, 0).applyEuler(rig.rotation);
+    if (n.isAgent) p.y += Math.sin(a * 2) * 0.35;
+    n.g.position.copy(p);
+    n.mesh.rotation.x += dt * 2; n.mesh.rotation.y += dt * 1.5;
+    n.mesh.material.color.copy(n.color); n.glow.material.color.copy(n.color);
+    n.mesh.material.opacity = n.fade; n.glow.material.opacity = n.fade;
+  }
+  camera.position.x += (mx * 1.6 - camera.position.x) * dt * 1.5;
+  camera.position.y += (1.1 - my * 1.0 - camera.position.y) * dt * 1.5;
+  camera.lookAt(0, 0, 0);
+  composer.render();
+  requestAnimationFrame(frame);
+}
+
+// ───────────────────────── 2D panels ─────────────────────────
+function sizeCanvas(c) {
+  const r = c.getBoundingClientRect();
+  c.width = Math.max(1, r.width * devicePixelRatio);
+  c.height = Math.max(1, r.height * devicePixelRatio);
+}
+
+function renderSessions() {
+  const box = $('sessions');
+  const list = (snap?.sessions ?? []).filter((s) => s.phase !== 'ended' || now() - s.lastEvent < 60000);
+  if (!list.length) {
+    box.innerHTML = `<div class="empty">NO LIVE SESSIONS<br><br>Every Claude Code session on this Mac reports here through
+      <b>hooks</b>: tool calls, thinking, permission prompts, subagents and screen control arrive as they happen.<br><br>
+      Nothing here costs tokens. Start or continue a Claude session to light it up.</div>`;
+    return;
+  }
+  box.innerHTML = list.map((s) => {
+    const P = PHASE[s.phase] ?? PHASE.idle;
+    const c = P.c;
+    const hot = ['arming', 'control', 'waiting'].includes(s.phase);
+    const now_ = s.tool ? `<span class="k">▸ ${esc(s.tool)}</span><span class="d">${esc(s.detail)}</span>`
+      : `<span class="k">▸</span><span class="d">${esc(P.label)}</span>`;
+    const wait = s.phase === 'waiting' ? `<div class="sess-wait">⚑ ${esc(s.waitReason || 'Waiting for your response')}</div>` : '';
+    const msg = s.lastMessage && (s.phase === 'done' || s.phase === 'error') ? `<div class="sess-msg"><b>Claude:</b> ${esc(s.lastMessage)}</div>`
+      : s.lastPrompt ? `<div class="sess-msg"><b>You:</b> ${esc(s.lastPrompt)}</div>` : '';
+    const agents = (s.agents || []).filter((a) => !a.ended || now() - a.ended < 120000).slice(-5).map((a) =>
+      `<div class="agent ${a.ended ? 'done' : ''}"><i></i><span class="t">${esc(a.type)}</span><span class="d">${esc(a.desc)}${a.tools ? ` · ${a.tools} tools` : ''}${!a.ended && a.last ? ` · ${esc(a.last)}` : ''}</span></div>`).join('');
+    return `<div class="sess ${hot ? 'hot' : ''}" style="--c:${c}">
+      <div class="sess-h"><div class="sess-name">${esc(s.name)}</div><div class="sess-phase">${esc(s.title)}</div><div class="sess-time">${dur(now() - s.phaseSince)}</div></div>
+      <div class="sess-now">${now_}</div>${wait}${msg}
+      ${contextBlock(s)}
+      <div class="sess-bar">${historyBar(s)}</div>
+      <div class="sess-stats"><span>TOOLS <b>${s.toolCount}</b></span><span>ERR <b>${s.errorCount}</b></span><span>AGENTS <b>${(s.agents || []).length}</b></span><span>UP <b>${dur(now() - s.started)}</b></span>${s.mode ? `<span>${esc(s.mode.toUpperCase())}</span>` : ''}</div>
+      ${agents ? `<div class="agents">${agents}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+const tk = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n ?? 0);
+const pctColor = (p) => p >= 90 ? '#ff3b30' : p >= 75 ? '#ffb02e' : p >= 50 ? '#ffd166' : '#4de8ff';
+const CAT = ['#4d8dff', '#ff7a3d', '#3ec99a', '#9aa4ad', '#a58bff', '#6b7680', '#ff4fd8', '#ffd166'];
+const clockTime = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); };
+
+/** Context window, model/effort, cost and prompt-cache state for one session. */
+function contextBlock(s) {
+  const u = s.usage || {}, c = u.context;
+  const model = u.model ? String(u.model).replace(/^claude-/, '').replace(/-(\d)-(\d)/, ' $1.$2') : '';
+  const meta = [model && `<span><b>${esc(model)}</b>${s.effort ? ' · ' + esc(s.effort) : ''}</span>`];
+  if (u.costUsd != null) meta.push(`<span>COST <b>$${Number(u.costUsd).toFixed(2)}</b></span>`);
+  if (u.cache) {
+    const left = u.cache.expiresAt ? u.cache.expiresAt - now() : 0;
+    meta.push(u.cache.warm && left > 0 ? `<span>CACHE <b>warm ${dur(left)}</b></span>` : `<span class="cold">CACHE cold — next message rereads ${c ? tk(c.tokens) : 'it'}</span>`);
+  }
+  if (!c) return meta.some(Boolean) ? `<div class="ctx-m">${meta.filter(Boolean).join('')}</div>` : '';
+  // Like Claude's own Context meter: measured against the auto-compact point when it is below the model window.
+  const limit = c.autocompactAt && c.autocompactAt < c.window ? c.autocompactAt : c.window;
+  const pct = Math.round((c.tokens / limit) * 100);
+  const cats = (c.categories || []).filter((x) => x.tokens > 0 && !/deferred|free space|autocompact buffer/i.test(x.name));
+  const segs = cats.length ? cats.map((x, i) => `<i title="${esc(x.name)} ${tk(x.tokens)}" style="width:${Math.min(100, (x.tokens / limit) * 100)}%;background:${CAT[i % CAT.length]}"></i>`).join('')
+    : `<i style="width:${Math.min(100, pct)}%;background:${pctColor(pct)}"></i>`;
+  const mark = '';
+  return `<div class="ctx"><div class="ctx-h"><span>CONTEXT <b style="color:${pctColor(pct)}">${pct}%</b></span><span title="model window ${tk(c.window)}">${tk(c.tokens)} / ${tk(limit)}${limit < c.window ? ' · auto-compact' : ''}</span></div>
+    <div class="ctx-bar">${segs}${mark}</div><div class="ctx-m">${meta.filter(Boolean).join('')}</div></div>`;
+}
+
+function renderLimits() {
+  const L = snap?.limits ?? [];
+  const name = { five_hour: '5-HOUR', seven_day: 'WEEK', seven_day_opus: 'WEEK · OPUS', seven_day_sonnet: 'WEEK · SONNET' };
+  $('limits').innerHTML = L.map((l) => {
+    const p = Math.round(l.percentUsed), col = pctColor(p), C = 2 * Math.PI * 12;
+    return `<div class="lim" title="${esc(l.kind)}${l.resetsAt ? ' · resets ' + clockTime(l.resetsAt) : ''}"><svg viewBox="0 0 30 30"><circle class="bg" cx="15" cy="15" r="12"/><circle cx="15" cy="15" r="12" stroke="${col}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - p / 100)}" style="filter:drop-shadow(0 0 3px ${col})"/></svg>
+      <div><b style="color:${col}">${p}%</b><span>${name[l.kind] ?? esc(l.kind.replace(/_/g, ' ').toUpperCase())}<em class="rs">${l.resetsAt ? ' · resets ' + clockTime(l.resetsAt) : ''}</em></span></div></div>`;
+  }).join('');
+}
+
+function historyBar(s) {
+  const span = 5 * 60000, end = now(), start = end - span;
+  const h = s.history || [];
+  let out = '';
+  for (let i = 0; i < h.length; i++) {
+    const a = Math.max(start, h[i].t), b = Math.min(end, i + 1 < h.length ? h[i + 1].t : end);
+    if (b <= a) continue;
+    out += `<i style="width:${((b - a) / span) * 100}%;background:${(PHASE[h[i].p] ?? PHASE.idle).c}"></i>`;
+  }
+  const first = h.length ? Math.max(start, h[0].t) : end;
+  return `<i style="width:${((first - start) / span) * 100}%"></i>` + out;
+}
+
+const laneKey = (f) => f.sid + '|' + (f.agentId || 'main');
+const laneFeeds = new Map();   // laneKey -> items
+function storeFeed(f) {
+  const k = laneKey(f);
+  if (!laneFeeds.has(k)) laneFeeds.set(k, []);
+  const a = laneFeeds.get(k); a.push(f); if (a.length > 150) a.shift();
+}
+
+/** Every live session gets a lane; every running (or just-finished) subagent gets its own. */
+function activeLanes() {
+  const out = [];
+  for (const s of snap?.sessions ?? []) {
+    if (s.phase === 'ended' && now() - s.lastEvent > 30000) continue;
+    out.push({ key: s.id + '|main', s, a: null });
+    for (const a of s.agents || []) if (!a.ended || now() - a.ended < 30000) out.push({ key: s.id + '|' + a.id, s, a });
+  }
+  return out;
+}
+
+function laneHead(L) {
+  const { s, a } = L;
+  const P = PHASE[s.phase] ?? PHASE.idle;
+  const items = laneFeeds.get(L.key) || [];
+  const rate = items.filter((f) => f.t > now() - 60000).length;
+  if (a) {
+    const st = a.ended ? 'DONE' : 'RUNNING';
+    return `<div class="lh1"><div class="ln">${esc(s.name)} <small>› ${esc(a.type)}</small></div><div class="lp" style="--c:${a.ended ? '#4dff9e' : '#b48cff'};color:var(--c);border-color:var(--c)">${st}</div><div class="lr">${rate}/m</div></div>
+      <div class="lh2"><b>${a.tools} tools</b> · ${esc(a.desc)}${!a.ended && a.last ? ` · now ${esc(a.last)}` : ''} · ${dur((a.ended || now()) - a.started)}</div>`;
+  }
+  const doing = s.phase === 'waiting' ? (s.waitReason || 'Waiting for your response') : s.tool ? `${s.tool}${s.detail ? ' · ' + s.detail : ''}` : P.label;
+  const cx = s.usage?.context;
+  const cp = cx ? Math.round((cx.tokens / (cx.autocompactAt && cx.autocompactAt < cx.window ? cx.autocompactAt : cx.window)) * 100) : null;
+  return `<div class="lh1"><div class="ln">${esc(s.name)}</div>${cp != null ? `<div class="ctxp" style="color:${pctColor(cp)}" title="context used">CTX ${cp}%</div>` : ''}<div class="lp">${esc(s.title)}</div><div class="lr">${rate}/m</div></div>
+    <div class="lh2"><b>${s.toolCount} tools</b> · ${esc(doing)}</div>`;
+}
+
+function renderLanes() {
+  const grid = $('laneGrid');
+  const lanes = activeLanes();
+  $('laneCount').textContent = lanes.length;
+  const cols = lanes.length > 8 ? 3 : lanes.length > 3 ? 2 : 1;
+  const prevCols = Number(grid.style.getPropertyValue('--cols') || 1);
+  if (cols !== prevCols) {
+    grid.style.setProperty('--cols', cols);
+    document.body.style.setProperty('--rw', cols === 1 ? 'var(--side)' : `calc(var(--side) * ${cols} - ${(cols - 1) * 40}px)`);
+    rightShift = Math.max(0, document.getElementById('rightcol').getBoundingClientRect().width + 14 - parseFloat(getComputedStyle(document.body).getPropertyValue('--side')));
+    resize();
+  }
+  const want = new Set(lanes.map((l) => l.key));
+  for (const el of [...grid.children]) if (!want.has(el.dataset.key)) el.remove();
+  lanes.forEach((L, i) => {
+    let el = grid.querySelector(`[data-key="${CSS.escape(L.key)}"]`);
+    if (!el) {
+      el = document.createElement('section');
+      el.className = 'panel lane' + (L.a ? ' lane-agent' : '');
+      el.dataset.key = L.key;
+      el.innerHTML = '<div class="lh"></div><div class="feed"></div>';
+      const items = laneFeeds.get(L.key) || [];
+      el.querySelector('.feed').innerHTML = items.length ? items.slice(-80).reverse().map(feedRow).join('') : '<div class="lane-empty">No events yet on this line of work.</div>';
+    }
+    if (grid.children[i] !== el) grid.insertBefore(el, grid.children[i] || null);
+    const P = PHASE[L.s.phase] ?? PHASE.idle;
+    if (!L.a) el.style.setProperty('--c', P.c);
+    el.classList.toggle('hot', !L.a && ['arming', 'control', 'waiting'].includes(L.s.phase));
+    el.querySelector('.lh').innerHTML = laneHead(L);
+  });
+  if (!lanes.length) grid.innerHTML = '<section class="panel lane"><div class="lane-empty">Each session and subagent gets its own telemetry panel here while it runs.</div></section>';
+}
+
+function feedRow(f) {
+  const c = f.ev === 'TOOL' ? (KIND[f.kind] ?? KIND.other) : (EVC[f.ev] ?? '#8aa4ad');
+  const who = f.agentId ? '' : f.agent ? `${f.agent}` : '';
+  return `<div class="fi" style="border-left-color:${c}"><span class="t">${hhmmss(f.t)}</span><span class="e" style="color:${c}">${esc(f.ev)}</span>
+    <span class="b"><span class="l">${esc(f.label)}</span>${who ? ` <span class="s">· ${esc(who)}</span>` : ''}<span class="d">${esc(f.detail)}</span></span></div>`;
+}
+function addFeed(f) {
+  feedItems.push(f);
+  if (feedItems.length > 400) feedItems.shift();
+  storeFeed(f);
+  const lane = $('laneGrid').querySelector(`[data-key="${CSS.escape(laneKey(f))}"] .feed`);
+  if (lane) {
+    lane.querySelector('.lane-empty')?.remove();
+    lane.insertAdjacentHTML('afterbegin', feedRow(f));
+    while (lane.children.length > 80) lane.lastChild.remove();
+  } else if (snap) renderLanes();
+  const color = f.ev === 'TOOL' ? (KIND[f.kind] ?? KIND.other) : (EVC[f.ev] ?? '#4de8ff');
+  spawnComet(color);
+  if (['ARMING', 'CONTROL', 'RELEASED', 'DONE', 'PROMPT', 'BLOCKED'].includes(f.ev)) spawnWave(color, true);
+}
+
+function drawSpark() {
+  const c = $('spark'), g = c.getContext('2d');
+  const W = c.width, H = c.height, dpr = devicePixelRatio;
+  g.clearRect(0, 0, W, H);
+  const bins = 60, span = 5 * 60000, end = now();
+  const counts = new Array(bins).fill(0);
+  for (const f of feedItems) { const k = Math.floor((f.t - (end - span)) / (span / bins)); if (k >= 0 && k < bins) counts[k]++; }
+  const max = Math.max(4, ...counts);
+  const bw = W / bins;
+  const acc = getComputedStyle(document.body).getPropertyValue('--accent').trim() || '#4de8ff';
+  counts.forEach((n, i) => {
+    const h = (n / max) * (H - 8 * dpr);
+    g.fillStyle = acc; g.globalAlpha = 0.25 + 0.75 * (i / bins);
+    g.fillRect(i * bw + 1, H - h - 2 * dpr, bw - 2, h);
+  });
+  g.globalAlpha = 1;
+  const lastMin = feedItems.filter((f) => f.t > end - 60000).length;
+  $('rate').textContent = `${lastMin} ev/min`;
+}
+
+function drawLanes() {
+  const c = $('lanes'), g = c.getContext('2d');
+  const W = c.width, H = c.height, dpr = devicePixelRatio;
+  g.clearRect(0, 0, W, H);
+  const list = (snap?.sessions ?? []).slice(-6);
+  const span = 15 * 60000, end = now(), start = end - span;
+  const padL = 110 * dpr, padR = 10 * dpr, top = 10 * dpr, axis = 16 * dpr;
+  const lanesH = H - top - axis;
+  g.font = `${10 * dpr}px ui-monospace, Menlo`;
+  g.textBaseline = 'middle';
+  // grid
+  for (let m = 0; m <= 15; m++) {
+    const x = padL + ((W - padL - padR) * m) / 15;
+    g.strokeStyle = m % 5 === 0 ? 'rgba(77,232,255,.22)' : 'rgba(77,232,255,.07)';
+    g.beginPath(); g.moveTo(x, top); g.lineTo(x, top + lanesH); g.stroke();
+    if (m % 5 === 0) { g.fillStyle = 'rgba(190,235,255,.45)'; g.fillText(m === 15 ? 'now' : `-${15 - m}m`, x - 10 * dpr, H - axis / 2); }
+  }
+  if (!list.length) { g.fillStyle = 'rgba(190,235,255,.35)'; g.fillText('waiting for sessions…', padL + 10 * dpr, top + lanesH / 2); return; }
+  const lh = Math.min(30 * dpr, lanesH / list.length);
+  list.forEach((s, i) => {
+    const y = top + i * lh + lh * 0.18, h = lh * 0.64;
+    g.fillStyle = 'rgba(216,246,255,.8)';
+    g.fillText(s.name.length > 14 ? s.name.slice(0, 13) + '…' : s.name, 8 * dpr, y + h / 2);
+    g.fillStyle = 'rgba(255,255,255,.03)'; g.fillRect(padL, y, W - padL - padR, h);
+    const hist = s.history || [];
+    for (let k = 0; k < hist.length; k++) {
+      const a = Math.max(start, hist[k].t), b = Math.min(end, k + 1 < hist.length ? hist[k + 1].t : end);
+      if (b <= a) continue;
+      const x0 = padL + ((a - start) / span) * (W - padL - padR), x1 = padL + ((b - start) / span) * (W - padL - padR);
+      const col = (PHASE[hist[k].p] ?? PHASE.idle).c;
+      g.fillStyle = col; g.globalAlpha = ['idle', 'done', 'ended'].includes(hist[k].p) ? 0.25 : 0.85;
+      g.fillRect(x0, y, Math.max(1, x1 - x0), h);
+      g.globalAlpha = 1;
+    }
+  });
+  // now cursor
+  g.strokeStyle = '#4de8ff'; g.shadowColor = '#4de8ff'; g.shadowBlur = 8;
+  g.beginPath(); g.moveTo(W - padR, top); g.lineTo(W - padR, top + lanesH); g.stroke(); g.shadowBlur = 0;
+}
+
+function renderLegend() {
+  const keys = ['thinking', 'working', 'observing', 'browsing', 'operating', 'arming', 'control', 'waiting', 'done'];
+  $('legend').innerHTML = keys.map((k) => `<span><i style="background:${PHASE[k].c}"></i>${k.toUpperCase()}</span>`).join('');
+}
+
+function renderMix() {
+  const tot = {};
+  for (const s of snap?.sessions ?? []) for (const [k, v] of Object.entries(s.kinds || {})) tot[k] = (tot[k] || 0) + v;
+  const rows = Object.entries(tot).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const sum = rows.reduce((a, [, v]) => a + v, 0);
+  const max = Math.max(1, ...rows.map(([, v]) => v));
+  $('toolTotal').textContent = `${Object.values(tot).reduce((a, b) => a + b, 0)} calls`;
+  $('mix').innerHTML = rows.length ? rows.map(([k, v]) => `<div class="mb"><span>${k.toUpperCase()}</span><span class="bar"><i style="width:${(v / max) * 100}%;background:${KIND[k] ?? KIND.other};box-shadow:0 0 8px ${KIND[k] ?? KIND.other}"></i></span><span class="n">${v}</span></div>`).join('')
+    : '<div class="empty" style="padding:6px 0">No tool calls yet.</div>';
+  void sum;
+}
+
+function renderScreen() {
+  const p = $('screenPanel');
+  const ctl = snap?.control ?? {}, gate = snap?.gate, set = snap?.settings ?? {};
+  let state = 'safe', title = 'SCREEN IS YOURS', detail = 'Claude will warn you before it touches the mouse or keyboard.', count = '';
+  if (!set.gate) { state = 'off'; title = 'GUARD OFF'; detail = 'Claude can take the screen without a countdown.'; }
+  if (gate) {
+    state = gate.userBusy ? 'busy' : 'arming';
+    title = gate.userBusy ? 'LET GO OF THE MOUSE' : `TAKING SCREEN IN ${Math.ceil(gate.remaining)}`;
+    detail = `${gate.session} wants ${gate.label}${gate.detail ? ` · ${gate.detail}` : ''}`;
+    count = gate.userBusy ? '✋' : Math.ceil(gate.remaining);
+  } else if (ctl.active) {
+    state = 'control';
+    const quiet = now() - ctl.lastActivity;
+    title = ctl.executing ? 'CLAUDE HAS THE SCREEN' : 'CLAUDE HOLDING SCREEN';
+    detail = ctl.executing ? `${ctl.session} · ${ctl.detail || ctl.label}` : `Between actions · hands off for ${Math.max(0, Math.ceil(ctl.hold - quiet / 1000))}s more`;
+  } else if (ctl.returnedAt && now() - ctl.returnedAt < 60000) {
+    state = 'returned'; title = 'SCREEN IS YOURS'; detail = `Claude released control ${dur(now() - ctl.returnedAt)} ago.`;
+  }
+  p.dataset.state = state;
+  $('screenState').textContent = title;
+  $('screenDetail').textContent = detail;
+  $('monCount').textContent = count;
+  $('monGlyph').style.display = count ? 'none' : '';
+  $('screenHint').textContent = set.gate ? `guard armed · ${set.countdown}s` : 'guard off';
+  for (const el of document.querySelectorAll('[data-set]')) el.checked = !!set[el.dataset.set];
+  for (const b of document.querySelectorAll('[data-cd]')) b.classList.toggle('on', Number(b.dataset.cd) === set.countdown);
+
+  // full-window alarm
+  document.body.classList.toggle('alarming', !!gate);
+  document.body.classList.toggle('busy', !!gate?.userBusy);
+  if (gate) {
+    $('alarmNum').textContent = gate.userBusy ? '✋' : Math.ceil(gate.remaining);
+    $('alarmArc').style.strokeDashoffset = String(540.35 * (1 - gate.remaining / gate.full));
+    $('alarmSub').textContent = gate.userBusy ? `You're using the computer — Claude is waiting for you to let go (auto-block in ${Math.max(0, 30 - Math.floor(gate.waited))}s)`
+      : `${gate.session} · ${gate.label}${gate.detail ? ' · ' + gate.detail : ''}`;
+  }
+}
+
+function renderTop() {
+  const ph = snap?.phase ?? 'idle';
+  const P = PHASE[ph] ?? PHASE.idle;
+  document.body.dataset.phase = ph;
+  target.set(P.c);
+  targetEnergy = P.e;
+  $('topTitle').textContent = snap?.title ?? 'STANDBY';
+  $('roTitle').textContent = snap?.title ?? 'STANDBY';
+  const live = (snap?.sessions ?? []).filter((s) => s.phase !== 'ended');
+  const nAgents = live.reduce((a, s) => a + (s.agents || []).filter((x) => !x.ended).length, 0);
+  setStat('sess', live.length, 'SESSION', 'SESSIONS');
+  setStat('agent', nAgents, 'SUBAGENT', 'SUBAGENTS');
+  setStat('ev', snap?.events ?? 0, 'EVENT', 'EVENTS');
+  // headline: the session that decides the global phase
+  const lead = live.slice().sort((a, b) => (rank(b.phase) - rank(a.phase)) || (b.lastEvent - a.lastEvent))[0];
+  let sub = P.label, meta = '';
+  if (snap?.gate) { sub = `Hands off — ${snap.gate.label}${snap.gate.detail ? ' · ' + snap.gate.detail : ''}`; meta = snap.gate.session; }
+  else if (snap?.control?.active) { sub = snap.control.executing ? `${snap.control.label} · ${snap.control.detail}` : 'Holding the screen between actions'; meta = snap.control.session; }
+  else if (lead) {
+    if (lead.phase === 'waiting') sub = lead.waitReason || 'Waiting for your response';
+    else if (lead.tool) sub = `${lead.tool}${lead.detail ? ' · ' + lead.detail : ''}`;
+    else if (lead.phase === 'done' && lead.lastMessage) sub = lead.lastMessage;
+    meta = `${lead.name.toUpperCase()} · ${dur(now() - lead.phaseSince)} IN STATE`;
+  }
+  $('roSub').textContent = sub;
+  $('roMeta').textContent = meta;
+  // 3D nodes
+  for (const n of nodes.values()) n.alive = false;
+  for (const s of live) {
+    upsertNode('s:' + s.id, (PHASE[s.phase] ?? PHASE.idle).c, false);
+    for (const a of s.agents || []) if (!a.ended || now() - a.ended < 8000) upsertNode('a:' + a.id, a.ended ? '#4dff9e' : '#b48cff', true);
+  }
+}
+function setStat(id, n, one, many) {
+  $(id + 'Count').textContent = n.toLocaleString();
+  $(id + 'Lbl').textContent = n === 1 ? one : many;
+  $(id + 'Count').parentElement.classList.toggle('zero', n === 0);
+}
+const rank = (p) => ({ arming: 12, control: 11, waiting: 10, operating: 9, browsing: 8, working: 7, observing: 7, compacting: 6, thinking: 5, error: 4, done: 3, idle: 2, ended: 1 }[p] ?? 0);
+
+const VLABEL = { screen: 'SCREEN', needs: 'NEEDS YOU', done: 'DONE', summary: 'SUMMARY', errors: 'ERRORS', agents: 'SUBAGENTS' };
+const VNICE = (v) => ({ bm_george: 'George (UK)', bm_lewis: 'Lewis (UK)', bm_fable: 'Fable (UK)', bm_daniel: 'Daniel (UK)', bf_emma: 'Emma (UK)', bf_isabella: 'Isabella (UK)', bf_alice: 'Alice (UK)', bf_lily: 'Lily (UK)' }[v] || v);
+function renderVoice() {
+  const v = snap?.voice; if (!v) return;
+  $('vcOn').textContent = v.on ? 'ON' : 'OFF';
+  $('vcOn').classList.toggle('off', !v.on);
+  $('vcEngine').textContent = v.engine === 'kokoro' ? 'KOKORO' : v.engine === 'starting' ? 'LOADING…' : 'SYSTEM';
+  const sel = $('vcName');
+  const list = (v.voices && v.voices.length ? v.voices : [v.name]);
+  const sig = list.join(',') + '|' + v.name;
+  if (sel.dataset.sig !== sig && document.activeElement !== sel) {
+    const order = (x) => (x.startsWith('bm') ? 0 : x.startsWith('bf') ? 1 : x.startsWith('am') ? 2 : 3);
+    sel.innerHTML = list.slice().sort((a, b) => order(a) - order(b) || a.localeCompare(b)).map((x) => `<option value="${esc(x)}" ${x === v.name ? 'selected' : ''}>${esc(VNICE(x))}</option>`).join('');
+    sel.dataset.sig = sig;
+  }
+  if (document.activeElement !== $('vcSpeed')) $('vcSpeed').value = Math.round(v.speed * 100);
+  $('vcSpeedV').textContent = Number(v.speed).toFixed(2) + '×';
+  $('vcEvents').innerHTML = Object.keys(VLABEL).map((k) => `<button data-vev="${k}" class="${v.events[k] ? 'on' : ''}">${VLABEL[k]}</button>`).join('');
+}
+
+function renderAll() { renderVoice(); renderLimits(); renderTop(); renderSessions(); renderScreen(); renderMix(); renderLanes(); }
+
+// ───────────────────────── wiring ─────────────────────────
+async function post(action, value) {
+  try {
+    const r = await fetch('/control', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AgentHUD': '1' }, body: JSON.stringify({ action, value }) });
+    snap = await r.json(); renderAll();
+  } catch {}
+}
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('[data-act]'); if (a) post(a.dataset.act);
+  const cd = e.target.closest('[data-cd]'); if (cd) post('countdown', Number(cd.dataset.cd));
+});
+document.addEventListener('change', (e) => { const s = e.target.closest('[data-set]'); if (s) post(s.dataset.set, s.checked); });
+
+function connect() {
+  const es = new EventSource('/stream');
+  es.addEventListener('snapshot', (m) => {
+    snap = JSON.parse(m.data);
+    clockSkew = snap.now - Date.now();
+    renderAll();
+  });
+  es.addEventListener('feed', (m) => addFeed(JSON.parse(m.data)));
+  es.onopen = () => $('link').classList.add('on');
+  es.onerror = () => { $('link').classList.remove('on'); };
+}
+
+function applyReactor() {
+  localStorage.setItem('reactor', JSON.stringify(RC));
+  $('rcSize').value = RC.size; $('rcGlow').value = RC.glow; $('rcMotion').value = RC.motion;
+  $('rcSizeV').textContent = RC.size + '%'; $('rcGlowV').textContent = RC.glow + '%'; $('rcMotionV').textContent = RC.motion + '%';
+  canvas.style.filter = RC.glow < 100 ? `brightness(${0.25 + 0.75 * RC.glow / 100})` : '';
+  document.body.classList.toggle('reactor-off', RC.off);
+  $('rcOff').classList.toggle('on', RC.off);
+  $('rcOff').textContent = RC.off ? 'ON' : 'OFF';
+  camera.zoom = RC.size / 100; camera.updateProjectionMatrix();
+}
+for (const k of ['size', 'glow', 'motion']) {
+  $('rc' + k[0].toUpperCase() + k.slice(1)).addEventListener('input', (e) => { RC[k] = Number(e.target.value); applyReactor(); });
+}
+$('rcOff').addEventListener('click', () => { RC.off = !RC.off; applyReactor(); });
+$('vcOn').addEventListener('click', () => post('voice'));
+$('vcTest').addEventListener('click', () => post('voiceTest'));
+$('vcName').addEventListener('change', (e) => post('voiceName', e.target.value));
+$('vcSpeed').addEventListener('change', (e) => post('voiceSpeed', Number(e.target.value) / 100));
+$('vcSpeed').addEventListener('input', (e) => { $('vcSpeedV').textContent = (Number(e.target.value) / 100).toFixed(2) + '×'; });
+$('vcEvents').addEventListener('click', (e) => { const b = e.target.closest('[data-vev]'); if (b) post('voiceEvent', { name: b.dataset.vev, on: !b.classList.contains('on') }); });
+
+async function boot() {
+  applyReactor();
+  renderLegend();
+  resize();
+  try {
+    const r = await fetch('/state');
+    const j = await r.json();
+    snap = j.snapshot; feedItems = j.feed || [];
+    feedItems.forEach(storeFeed);
+    clockSkew = snap.now - Date.now();
+    renderAll();
+  } catch {}
+  connect();
+  setInterval(() => { $('clock').textContent = new Date().toTimeString().slice(0, 8); }, 250);
+  setInterval(() => { if (snap) { renderSessions(); renderScreen(); renderTop(); renderLanes(); } drawSpark(); drawLanes(); }, 1000);
+  requestAnimationFrame(frame);
+}
+boot();

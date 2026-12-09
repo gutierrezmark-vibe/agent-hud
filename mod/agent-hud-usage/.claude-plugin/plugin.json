@@ -1,0 +1,1 @@
+{ "name": "agent-hud-usage", "version": "0.1.0", "description": "Sends this session's context, rate-limit, cost and cache numbers to the local AgentHUD app (no tokens)" }

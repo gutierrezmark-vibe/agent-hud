@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentHUD</title>
+<link rel="stylesheet" href="hud.css">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js", "three/addons/": "./vendor/addons/" } }
+</script>
+</head>
+<body data-phase="idle">
+<canvas id="gl"></canvas>
+<div class="scan"></div>
+<div class="vignette"></div>
+
+<header class="top">
+  <div class="brand">
+    <div class="brand-mark"><i></i><i></i><i></i></div>
+    <div>
+      <div class="brand-name">AGENT<span>//</span>HUD</div>
+      <div class="brand-sub">CLAUDE ACTIVITY TELEMETRY</div>
+    </div>
+  </div>
+  <div class="top-status">
+    <div class="chip" id="topChip"><b></b><span id="topTitle">STANDBY</span></div>
+    <div class="stats">
+      <div class="stat"><b id="sessCount">0</b><span id="sessLbl">SESSIONS</span></div>
+      <div class="stat"><b id="agentCount">0</b><span id="agentLbl">SUBAGENTS</span></div>
+      <div class="stat"><b id="evCount">0</b><span id="evLbl">EVENTS</span></div>
+    </div>
+  </div>
+  <div class="top-right">
+    <div class="limits" id="limits" title="Plan limits, from Claude Code's own usage reading"></div>
+    <div class="link" id="link"><b></b><span>UPLINK</span></div>
+    <div class="clock" id="clock">--:--:--</div>
+  </div>
+</header>
+
+<aside class="panel left">
+  <div class="ph"><span>ACTIVE SESSIONS</span><em id="sessHint">hooks · 0 tokens</em></div>
+  <div id="sessions" class="sessions"></div>
+</aside>
+
+<main class="center">
+  <div class="reactor-ctl" id="reactorCtl">
+    <div class="rc-h">REACTOR <button id="rcOff" title="Turn the 3D view off to save power">OFF</button></div>
+    <label><span>SIZE</span><input type="range" id="rcSize" min="30" max="130" value="100"><em id="rcSizeV"></em></label>
+    <label><span>GLOW</span><input type="range" id="rcGlow" min="10" max="100" value="100"><em id="rcGlowV"></em></label>
+    <label><span>MOTION</span><input type="range" id="rcMotion" min="0" max="150" value="100"><em id="rcMotionV"></em></label>
+  </div>
+  <div class="voice-ctl" id="voiceCtl">
+    <div class="rc-h">VOICE <span id="vcEngine"></span><button id="vcOn">ON</button></div>
+    <label><span>VOICE</span><select id="vcName"></select></label>
+    <label><span>SPEED</span><input type="range" id="vcSpeed" min="70" max="150" value="105"><em id="vcSpeedV"></em></label>
+    <div class="vc-ev" id="vcEvents"></div>
+    <button class="vc-test" id="vcTest">TEST VOICE</button>
+  </div>
+  <div class="readout">
+    <div class="ro-label">PRIMARY STATUS</div>
+    <div class="ro-title" id="roTitle">STANDBY</div>
+    <div class="ro-sub" id="roSub">Awaiting telemetry from Claude Code hooks</div>
+    <div class="ro-meta" id="roMeta"></div>
+  </div>
+</main>
+
+<aside class="rightcol" id="rightcol">
+  <div class="panel tele-head">
+    <div class="ph"><span>LIVE TELEMETRY</span><em><b id="laneCount">0</b> LINES · <span id="rate">0 ev/min</span></em></div>
+    <canvas id="spark" height="34"></canvas>
+  </div>
+  <div class="lane-grid" id="laneGrid"></div>
+</aside>
+
+<footer class="bottom">
+  <section class="panel screen" id="screenPanel">
+    <div class="ph"><span>SCREEN CONTROL</span><em id="screenHint">guard armed</em></div>
+    <div class="screen-body">
+      <div class="monitor" id="monitorIcon">
+        <svg viewBox="0 0 120 92"><rect x="6" y="6" width="108" height="66" rx="4"/><path d="M46 86h28M60 72v14"/>
+          <g id="monGlyph"><circle cx="60" cy="39" r="13"/><path d="M60 26v26M47 39h26"/></g></svg>
+        <div class="mon-count" id="monCount"></div>
+      </div>
+      <div class="screen-text">
+        <div class="screen-state" id="screenState">SCREEN IS YOURS</div>
+        <div class="screen-detail" id="screenDetail">Claude will warn you before it touches the mouse or keyboard.</div>
+        <div class="screen-actions" id="gateActions">
+          <button class="btn go" data-act="go">GO NOW</button>
+          <button class="btn block" data-act="block">BLOCK</button>
+        </div>
+        <div class="screen-actions" id="releaseActions">
+          <button class="btn" data-act="release">MARK SCREEN AS MINE</button>
+        </div>
+      </div>
+    </div>
+    <div class="toggles" id="toggles">
+      <label><input type="checkbox" data-set="gate"><span>Warn before takeover</span></label>
+      <label><input type="checkbox" data-set="overlay"><span>Edge glow</span></label>
+      <label><input type="checkbox" data-set="toasts"><span>Pop-ups</span></label>
+      <label><input type="checkbox" data-set="sounds"><span>Sounds</span></label>
+      <label title="Keep the HUD window above other apps (⇧⌘T)"><input type="checkbox" data-set="pinned"><span>Always on top</span></label>
+      <div class="seg" id="cdSeg"><span>COUNTDOWN</span><button data-cd="2">2s</button><button data-cd="3">3s</button><button data-cd="5">5s</button><button data-cd="8">8s</button></div>
+    </div>
+  </section>
+  <section class="panel timeline">
+    <div class="ph"><span>ACTIVITY TIMELINE</span><em>last 15 min</em></div>
+    <canvas id="lanes"></canvas>
+    <div class="legend" id="legend"></div>
+  </section>
+  <section class="panel mix">
+    <div class="ph"><span>TOOL MIX</span><em id="toolTotal">0 calls</em></div>
+    <div id="mix" class="mixbars"></div>
+  </section>
+</footer>
+
+<div class="alarm" id="alarm">
+  <div class="alarm-ring"><svg viewBox="0 0 200 200"><circle class="bg" cx="100" cy="100" r="86"/><circle class="fg" id="alarmArc" cx="100" cy="100" r="86"/></svg>
+    <div class="alarm-num" id="alarmNum">3</div></div>
+  <div class="alarm-title">CLAUDE IS ABOUT TO TAKE THE SCREEN</div>
+  <div class="alarm-sub" id="alarmSub">Hands off the mouse & keyboard</div>
+  <div class="alarm-actions"><button class="btn go" data-act="go">GO NOW</button><button class="btn block" data-act="block">BLOCK</button></div>
+</div>
+
+<script type="module" src="hud.js"></script>
+</body>
+</html>
