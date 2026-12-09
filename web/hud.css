@@ -333,7 +333,7 @@ body.busy .alarm-num { color: var(--red); font-size: 84px; padding-top: 0; }
 .sess { padding: 7px 9px 7px 12px; }
 .sess-h { gap: 6px; }
 .sess .dot, .lane .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--c); box-shadow: 0 0 6px var(--c); flex: none; }
-.sess.live .dot, .lane.live .dot { animation: pulse 1s infinite; }
+.sess.live .dot, .lane.live .dot { animation: pulse 1s infinite; }   /* live dots pulse */
 .sess-name { font-size: 13px; }
 .sess-phase { font-size: 9.5px; letter-spacing: 1.5px; padding: 3px 5px 1px; }
 .sess-now { display: block; margin-top: 4px; font: 600 10.5px/1.3 -apple-system, sans-serif; color: var(--c); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -387,12 +387,11 @@ body.busy .alarm-num { color: var(--red); font-size: 84px; padding-top: 0; }
 .fi.done .b { color: rgba(220,255,236,.8); }
 .fi.done .tag { opacity: 1; }
 /* the step happening right now */
-.fi.now { border-left: 3px solid var(--now); background: color-mix(in srgb, var(--now) 14%, transparent); animation: nowpulse 1.6s ease-in-out infinite; }
+.fi.now { border-left: 3px solid var(--now); background: color-mix(in srgb, var(--now) 14%, transparent); }
 .fi.now .t { color: var(--now); font-weight: 700; }
 .fi.now .b { color: #fff; }
 .fi.now .ic, .fi.now .tag { opacity: 1; }
 .fi.now code { color: rgba(255,240,200,.7); }
-@keyframes nowpulse { 50% { background: color-mix(in srgb, var(--now) 6%, transparent); } }
 
 .ro-sub { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.4; font-family: -apple-system, sans-serif; font-size: 14px; }
 .reactor-ctl input[type=range], .voice-ctl input[type=range] { min-width: 0; width: 100%; }
@@ -408,3 +407,7 @@ body.no-center .center, body.no-center #gl { display: none; }
 .sess-more b { color: var(--cyan); font-weight: 500; }
 .sess-more:hover { color: var(--text); border-color: var(--cyan-d); }
 .sess.stale { opacity: .4; }
+/* feed text never animates on redraw: only a just-arrived line slides in, once */
+.fi { animation: none; }
+.fi.new { animation: slide .35s ease-out; }
+.agents:empty { display: none; }

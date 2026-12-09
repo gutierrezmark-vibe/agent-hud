@@ -37,6 +37,8 @@ const RC = Object.assign({ size: 100, glow: 100, motion: 100, off: false }, JSON
 let feedItems = [];
 let clockSkew = 0;
 const $ = (id) => document.getElementById(id);
+/** Replace an element's content only when it actually changed. Rewriting identical content restarts animations (blinking). */
+const setHTML = (el, html) => { if (el && el.__html !== html) { el.innerHTML = html; el.__html = html; } };
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const now = () => Date.now() + clockSkew;
 const dur = (ms) => {
@@ -338,17 +340,28 @@ function renderSessions() {
   const stale = all.filter((s) => isHidden(s) && !pinned.has(s.id));
   const list = showIdle ? all : all.filter((s) => !stale.includes(s));
   const more = stale.length ? `<div class="sess-more" data-more>${stale.length} idle or empty chat${stale.length > 1 ? 's' : ''} hidden · <b>${showIdle ? 'hide' : 'show'}</b></div>` : '';
+  const ALERT = ['arming', 'control'];   // only screen takeover flashes; everything else stays steady
+  // empty states
   if (!list.length) {
-    if (more) { box.innerHTML = `<div class="empty">Nothing running right now.</div>${more}`; return; }
-    box.innerHTML = `<div class="empty">NO LIVE SESSIONS<br><br>Every Claude Code session on this Mac reports here through
+    setHTML(box, more ? `<div class="empty">Nothing running right now.</div>${more}` : `<div class="empty">NO LIVE SESSIONS<br><br>Every Claude Code session on this Mac reports here through
       <b>hooks</b>: tool calls, thinking, permission prompts, subagents and screen control arrive as they happen.<br><br>
-      Nothing here costs tokens. Start or continue a Claude session to light it up.</div>`;
+      Nothing here costs tokens. Start or continue a Claude session to light it up.</div>`);
     return;
   }
-  box.innerHTML = list.map((s) => {
+  if (box.__html !== undefined) { box.innerHTML = ''; box.__html = undefined; }   // leaving an empty state
+  const want = new Set(list.map((s) => s.id));
+  for (const el of [...box.children]) if (!el.classList.contains('sess-more') && !want.has(el.dataset.sid)) el.remove();
+  list.forEach((s, i) => {
+    let el = box.querySelector(`.sess[data-sid="${CSS.escape(s.id)}"]`);
+    if (!el) {
+      el = document.createElement('div');
+      el.dataset.sid = s.id;
+      el.innerHTML = '<div class="sess-h"></div><div class="sess-now"></div><div class="sess-sub"></div><div class="agents"></div>';
+    }
+    const cards = box.querySelectorAll('.sess');
+    if (cards[i] !== el) box.insertBefore(el, cards[i] || box.querySelector('.sess-more'));
     const P = PHASE[s.phase] ?? PHASE.idle;
     const live = isLive(s);
-    const hot = ['arming', 'control', 'waiting'].includes(s.phase);
     const line = live ? `${doingNow(s)} · ${dur(now() - s.phaseSince)}` : isStale(s) ? `Idle · last activity ${ago(idleFor(s))}`
       : s.phase === 'done' ? `✓ Done ${ago(now() - s.phaseSince)}` : P.label;
     const cp = ctxPct(s);
@@ -358,12 +371,21 @@ function renderSessions() {
       `<div class="agent"><i></i><span class="t">${esc(a.type)}</span><span class="d">${esc(a.desc)}</span></div>`).join('');
     const shown = laneShown(s), pin = pinned.has(s.id);
     const tip = pin ? 'Lane pinned: click to let it hide again' : shown ? 'Click to keep its lane showing' : 'Lane hidden: click to show it';
-    return `<div class="sess ${live ? 'live' : 'idle'} ${isStale(s) ? 'stale' : ''} ${hot ? 'hot' : ''} ${pin ? 'pinned' : ''}" data-sid="${esc(s.id)}" style="--c:${P.c}" title="${esc(tip)} · ${esc(s.cwd)}">
-      <div class="sess-h"><i class="dot"></i><div class="sess-name">${esc(chatName(s))}</div><div class="sess-phase">${esc(s.title)}</div></div>
-      <div class="sess-now">${esc(line)}${!shown ? ' · <span class="lane-off">hidden</span>' : pin ? ' · <span class="lane-pin">pinned</span>' : ''}</div><div class="sess-sub">${sub}</div>
-      ${agents ? `<div class="agents">${agents}</div>` : ''}
-    </div>`;
-  }).join('') + more;
+    const cls = `sess ${live ? 'live' : 'idle'} ${isStale(s) ? 'stale' : ''} ${ALERT.includes(s.phase) ? 'hot' : ''} ${pin ? 'pinned' : ''}`;
+    if (el.className !== cls) el.className = cls;
+    if (el.style.getPropertyValue('--c') !== P.c) el.style.setProperty('--c', P.c);
+    const title = `${tip} · ${s.cwd}`;
+    if (el.title !== title) el.title = title;
+    setHTML(el.children[0], `<i class="dot"></i><div class="sess-name">${esc(chatName(s))}</div><div class="sess-phase">${esc(s.title)}</div>`);
+    setHTML(el.children[1], `${esc(line)}${!shown ? ' · <span class="lane-off">hidden</span>' : pin ? ' · <span class="lane-pin">pinned</span>' : ''}`);
+    setHTML(el.children[2], sub);
+    setHTML(el.children[3], agents);
+  });
+  let m = box.querySelector('.sess-more');
+  if (more) {
+    if (!m) { m = document.createElement('div'); m.className = 'sess-more'; m.dataset.more = '1'; box.appendChild(m); }
+    setHTML(m, more.replace(/^<div[^>]*>|<\/div>$/g, ''));
+  } else m?.remove();
 }
 
 const pctColor = (p) => p >= 90 ? '#ff3b30' : p >= 75 ? '#ffb02e' : p >= 50 ? '#ffd166' : '#4de8ff';
@@ -372,11 +394,11 @@ const clockTime = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.t
 function renderLimits() {
   const L = snap?.limits ?? [];
   const name = { five_hour: '5-HOUR', seven_day: 'WEEK', seven_day_opus: 'WEEK · OPUS', seven_day_sonnet: 'WEEK · SONNET' };
-  $('limits').innerHTML = L.map((l) => {
+  setHTML($('limits'), L.map((l) => {
     const p = Math.round(l.percentUsed), col = pctColor(p), C = 2 * Math.PI * 12;
     return `<div class="lim" title="${esc(l.kind)}${l.resetsAt ? ' · resets ' + clockTime(l.resetsAt) : ''}"><svg viewBox="0 0 30 30"><circle class="bg" cx="15" cy="15" r="12"/><circle cx="15" cy="15" r="12" stroke="${col}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - p / 100)}" style="filter:drop-shadow(0 0 3px ${col})"/></svg>
       <div><b style="color:${col}">${p}%</b><span>${name[l.kind] ?? esc(l.kind.replace(/_/g, ' ').toUpperCase())}<em class="rs">${l.resetsAt ? ' · resets ' + clockTime(l.resetsAt) : ''}</em></span></div></div>`;
-  }).join('');
+  }).join(''));
 }
 
 const laneKey = (f) => f.sid + '|' + (f.agentId || 'main');
@@ -408,14 +430,14 @@ function laneHead(L) {
   if (a) {
     const st = !a.ended ? `▶ ${a.last ? describe(a.last, a.lastDetail, '').text : 'Working'} · ${dur(now() - a.started)}`
       : `✓ Finished ${dur(now() - a.ended)} ago · took ${dur(a.ended - a.started)}`;
-    return `<div class="lh1"><i class="dot"></i><div class="ln"><small>SUBAGENT</small>${esc(a.type)}: ${esc(a.desc)}</div><div class="lp">${a.ended ? 'DONE' : 'RUNNING'}</div></div>
-      <div class="lh2"><span class="st">${esc(st)}</span><span class="in">in ${esc(chatName(s))} · ${a.tools} tools · ${rate}/m</span></div>`;
+    return [`<i class="dot"></i><div class="ln"><small>SUBAGENT</small>${esc(a.type)}: ${esc(a.desc)}</div><div class="lp">${a.ended ? 'DONE' : 'RUNNING'}</div>`,
+      `<span class="st">${esc(st)}</span><span class="in">in ${esc(chatName(s))} · ${a.tools} tools · ${rate}/m</span>`];
   }
   const st = L.live ? `${doingNow(s)} · ${dur(now() - s.phaseSince)}` : isStale(s) ? `Idle · last activity ${ago(idleFor(s))}`
     : s.phase === 'done' ? `✓ Finished ${dur(now() - s.phaseSince)} ago` : P.label;
   const cp = ctxPct(s);
-  return `<div class="lh1"><i class="dot"></i><div class="ln" title="${esc(s.cwd)}">${esc(chatName(s))}</div>${cp != null ? `<div class="ctxp" style="color:${pctColor(cp)}" title="context used">CTX ${cp}%</div>` : ''}<div class="lp">${esc(s.title)}</div></div>
-    <div class="lh2"><span class="st">${esc(st)}</span><span class="in">${esc(s.name)} · ${s.toolCount} tools · ${rate}/m</span></div>`;
+  return [`<i class="dot"></i><div class="ln" title="${esc(s.cwd)}">${esc(chatName(s))}</div>${cp != null ? `<div class="ctxp" style="color:${pctColor(cp)}" title="context used">CTX ${cp}%</div>` : ''}<div class="lp">${esc(s.title)}</div>`,
+    `<span class="st">${esc(st)}</span><span class="in">${esc(s.name)} · ${s.toolCount} tools · ${rate}/m</span>`];
 }
 
 /** The newest line of a live panel is "now"; every other line is earlier. */
@@ -435,28 +457,36 @@ function renderLanes() {
     resize();
   }
   const want = new Set(lanes.map((l) => l.key));
-  for (const el of [...grid.querySelectorAll('.lane')]) if (!want.has(el.dataset.key)) el.remove();
+  for (const el of [...grid.querySelectorAll('.lane:not(.lane-none)')]) if (!want.has(el.dataset.key)) el.remove();
+  if (lanes.length) row.querySelector('.lane-none')?.remove();
   lanes.forEach((L, i) => {
     let el = row.querySelector(`.lane[data-key="${CSS.escape(L.key)}"]`);
     if (!el) {
       el = document.createElement('section');
       el.className = 'panel lane' + (L.a ? ' lane-agent' : '');
       el.dataset.key = L.key;
-      el.innerHTML = '<div class="lh"></div><div class="feed"></div>';
+      el.innerHTML = '<div class="lh"><div class="lh1"></div><div class="lh2"></div></div><div class="feed"></div>';
       const items = laneFeeds.get(L.key) || [];
       el.querySelector('.feed').innerHTML = items.length ? items.slice(-80).reverse().map(feedRow).join('') : '<div class="lane-empty">No events yet on this line of work.</div>';
     }
     if (row.children[i] !== el) row.insertBefore(el, row.children[i] || null);
     const P = PHASE[L.s.phase] ?? PHASE.idle;
-    el.style.setProperty('--c', L.a ? (L.a.ended ? '#4dff9e' : '#b48cff') : P.c);
+    const c = L.a ? (L.a.ended ? '#4dff9e' : '#b48cff') : P.c;
+    if (el.style.getPropertyValue('--c') !== c) el.style.setProperty('--c', c);
     el.classList.toggle('live', L.live);
-    el.classList.toggle('hot', !L.a && ['arming', 'control', 'waiting'].includes(L.s.phase));
-    el.querySelector('.lh').innerHTML = laneHead(L);
+    el.classList.toggle('hot', !L.a && ['arming', 'control'].includes(L.s.phase));   // only screen takeover flashes
+    const [h1, h2] = laneHead(L);
+    setHTML(el.querySelector('.lh1'), h1);
+    setHTML(el.querySelector('.lh2'), h2);
     markNow(el);
   });
-  if (!lanes.length) row.innerHTML = `<section class="panel lane lane-none"><div class="lane-empty">${(snap?.sessions ?? []).length
-    ? 'Nothing running right now. A lane appears as soon as a chat starts working, and tucks itself away after 30 minutes without activity.<br><br>Click a session on the left to bring its lane back.'
-    : 'Each chat and subagent gets its own live lane here while it runs.'}</div></section>`;
+  if (!lanes.length) {
+    let none = row.querySelector('.lane-none');
+    if (!none) { none = document.createElement('section'); none.className = 'panel lane lane-none'; row.appendChild(none); }
+    setHTML(none, `<div class="lane-empty">${(snap?.sessions ?? []).length
+      ? 'Nothing running right now. A lane appears as soon as a chat starts working, and tucks itself away after 30 minutes without activity.<br><br>Click a session on the left to bring its lane back.'
+      : 'Each chat and subagent gets its own live lane here while it runs.'}</div>`);
+  }
 }
 
 const ICON = { shell: '❯', edit: '✎', read: '≡', search: '⌕', web: '◍', agent: '◆', ask: '?', plan: '☰', skill: '✦', mcp: '⬡',
@@ -532,6 +562,8 @@ function addFeed(f) {
   if (lane) {
     lane.querySelector('.lane-empty')?.remove();
     lane.insertAdjacentHTML('afterbegin', feedRow(f));
+    // Only a line that just arrived slides in, once. Existing lines never replay it (that replay was the text blinking).
+    const row = lane.firstElementChild; row.classList.add('new'); setTimeout(() => row.classList.remove('new'), 600);
     while (lane.children.length > 80) lane.lastChild.remove();
     markNow(el);
   } else if (snap) renderLanes();
@@ -612,8 +644,8 @@ function renderMix() {
   const sum = rows.reduce((a, [, v]) => a + v, 0);
   const max = Math.max(1, ...rows.map(([, v]) => v));
   $('toolTotal').textContent = `${Object.values(tot).reduce((a, b) => a + b, 0)} calls`;
-  $('mix').innerHTML = rows.length ? rows.map(([k, v]) => `<div class="mb"><span>${k.toUpperCase()}</span><span class="bar"><i style="width:${(v / max) * 100}%;background:${KIND[k] ?? KIND.other};box-shadow:0 0 8px ${KIND[k] ?? KIND.other}"></i></span><span class="n">${v}</span></div>`).join('')
-    : '<div class="empty" style="padding:6px 0">No tool calls yet.</div>';
+  setHTML($('mix'), rows.length ? rows.map(([k, v]) => `<div class="mb"><span>${k.toUpperCase()}</span><span class="bar"><i style="width:${(v / max) * 100}%;background:${KIND[k] ?? KIND.other};box-shadow:0 0 8px ${KIND[k] ?? KIND.other}"></i></span><span class="n">${v}</span></div>`).join('')
+    : '<div class="empty" style="padding:6px 0">No tool calls yet.</div>');
   void sum;
 }
 
@@ -713,7 +745,7 @@ function renderVoice() {
   }
   if (document.activeElement !== $('vcSpeed')) $('vcSpeed').value = Math.round(v.speed * 100);
   $('vcSpeedV').textContent = Number(v.speed).toFixed(2) + '×';
-  $('vcEvents').innerHTML = Object.keys(VLABEL).map((k) => `<button data-vev="${k}" class="${v.events[k] ? 'on' : ''}">${VLABEL[k]}</button>`).join('');
+  setHTML($('vcEvents'), Object.keys(VLABEL).map((k) => `<button data-vev="${k}" class="${v.events[k] ? 'on' : ''}">${VLABEL[k]}</button>`).join(''));
 }
 
 function renderAll() { renderVoice(); renderLimits(); renderTop(); renderSessions(); renderScreen(); renderMix(); renderLanes(); }
