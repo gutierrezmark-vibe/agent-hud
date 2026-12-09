@@ -315,16 +315,18 @@ function renderSessions() {
     const P = PHASE[s.phase] ?? PHASE.idle;
     const c = P.c;
     const hot = ['arming', 'control', 'waiting'].includes(s.phase);
-    const now_ = s.tool ? `<span class="k">▸ ${esc(s.tool)}</span><span class="d">${esc(s.detail)}</span>`
+    const dsc = s.tool ? describe(s.tool, s.detail, s.kind) : null;
+    const now_ = dsc ? `<span class="k">▸</span><span class="d" style="color:var(--text)">${esc(dsc.text)}${dsc.code ? ` <code>${esc(dsc.code)}</code>` : ''}</span>`
       : `<span class="k">▸</span><span class="d">${esc(P.label)}</span>`;
+    const said = s.narration && s.narrationAt >= (s.lastPromptAt || 0) && s.phase !== 'done' ? `<div class="sess-say">${esc(s.narration)}</div>` : '';
     const wait = s.phase === 'waiting' ? `<div class="sess-wait">⚑ ${esc(s.waitReason || 'Waiting for your response')}</div>` : '';
     const msg = s.lastMessage && (s.phase === 'done' || s.phase === 'error') ? `<div class="sess-msg"><b>Claude:</b> ${esc(s.lastMessage)}</div>`
-      : s.lastPrompt ? `<div class="sess-msg"><b>You:</b> ${esc(s.lastPrompt)}</div>` : '';
+      : s.lastPrompt ? `<div class="sess-msg prompt"><b>You:</b> ${esc(s.lastPrompt)}</div>` : '';
     const agents = (s.agents || []).filter((a) => !a.ended || now() - a.ended < 120000).slice(-5).map((a) =>
       `<div class="agent ${a.ended ? 'done' : ''}"><i></i><span class="t">${esc(a.type)}</span><span class="d">${esc(a.desc)}${a.tools ? ` · ${a.tools} tools` : ''}${!a.ended && a.last ? ` · ${esc(a.last)}` : ''}</span></div>`).join('');
     return `<div class="sess ${hot ? 'hot' : ''}" style="--c:${c}">
       <div class="sess-h"><div class="sess-name">${esc(s.name)}</div><div class="sess-phase">${esc(s.title)}</div><div class="sess-time">${dur(now() - s.phaseSince)}</div></div>
-      <div class="sess-now">${now_}</div>${wait}${msg}
+      ${msg}<div class="sess-now">${now_}</div>${said}${wait}
       ${contextBlock(s)}
       <div class="sess-bar">${historyBar(s)}</div>
       <div class="sess-stats"><span>TOOLS <b>${s.toolCount}</b></span><span>ERR <b>${s.errorCount}</b></span><span>AGENTS <b>${(s.agents || []).length}</b></span><span>UP <b>${dur(now() - s.started)}</b></span>${s.mode ? `<span>${esc(s.mode.toUpperCase())}</span>` : ''}</div>
@@ -412,10 +414,11 @@ function laneHead(L) {
     return `<div class="lh1"><div class="ln">${esc(s.name)} <small>› ${esc(a.type)}</small></div><div class="lp" style="--c:${a.ended ? '#4dff9e' : '#b48cff'};color:var(--c);border-color:var(--c)">${st}</div><div class="lr">${rate}/m</div></div>
       <div class="lh2"><b>${a.tools} tools</b> · ${esc(a.desc)}${!a.ended && a.last ? ` · now ${esc(a.last)}` : ''} · ${dur((a.ended || now()) - a.started)}</div>`;
   }
-  const doing = s.phase === 'waiting' ? (s.waitReason || 'Waiting for your response') : s.tool ? `${s.tool}${s.detail ? ' · ' + s.detail : ''}` : P.label;
+  const doing = s.phase === 'waiting' ? (s.waitReason || 'Waiting for your response') : s.tool ? describe(s.tool, s.detail, s.kind).text : P.label;
   const cx = s.usage?.context;
   const cp = cx ? Math.round((cx.tokens / (cx.autocompactAt && cx.autocompactAt < cx.window ? cx.autocompactAt : cx.window)) * 100) : null;
-  return `<div class="lh1"><div class="ln">${esc(s.name)}</div>${cp != null ? `<div class="ctxp" style="color:${pctColor(cp)}" title="context used">CTX ${cp}%</div>` : ''}<div class="lp">${esc(s.title)}</div><div class="lr">${rate}/m</div></div>
+  const pin = s.lastPrompt ? `<div class="pin"><div class="fh"><b>YOUR PROMPT</b><span>${s.lastPromptAt ? dur(now() - s.lastPromptAt) + ' ago' : ''}</span></div><div class="ft">${esc(s.lastPrompt)}</div></div>` : '';
+  return pin + `<div class="lh1"><div class="ln">${esc(s.name)}</div>${cp != null ? `<div class="ctxp" style="color:${pctColor(cp)}" title="context used">CTX ${cp}%</div>` : ''}<div class="lp">${esc(s.title)}</div><div class="lr">${rate}/m</div></div>
     <div class="lh2"><b>${s.toolCount} tools</b> · ${esc(doing)}</div>`;
 }
 
@@ -452,11 +455,68 @@ function renderLanes() {
   if (!lanes.length) grid.innerHTML = '<section class="panel lane"><div class="lane-empty">Each session and subagent gets its own telemetry panel here while it runs.</div></section>';
 }
 
+const ICON = { shell: '❯', edit: '✎', read: '≡', search: '⌕', web: '◍', agent: '◆', ask: '?', plan: '☰', skill: '✦', mcp: '⬡',
+  takeover: '✋', appControl: '⧉', observe: '◎', browser: '◍', release: '↺', access: '⚿', other: '•' };
+const host = (u) => { try { return new URL(u).host.replace(/^www\./, ''); } catch { return u; } };
+
+/** Turn a tool call into plain English. Returns { text, code }: code is the technical bit, shown small and dim. */
+function describe(label, detail, kind) {
+  const d = detail || '';
+  const [server, tool] = label.includes('·') ? label.split('·') : ['', label];
+  switch (label) {
+    case 'Bash': case 'PowerShell':
+      return d.startsWith('$ ') ? { text: 'Running a command', code: d.slice(2) } : { text: d || 'Running a command', code: '' };
+    case 'Read': return { text: `Reading ${d}`, code: '' };
+    case 'Edit': case 'MultiEdit': return { text: `Editing ${d}`, code: '' };
+    case 'Write': return { text: `Writing ${d}`, code: '' };
+    case 'NotebookEdit': return { text: `Editing notebook ${d}`, code: '' };
+    case 'Grep': return { text: 'Searching the code', code: d };
+    case 'Glob': return { text: 'Finding files', code: d };
+    case 'ToolSearch': return { text: 'Loading tools', code: '' };
+    case 'WebFetch': return { text: `Reading ${d || 'a web page'}`, code: '' };
+    case 'WebSearch': return { text: `Searching the web: ${d}`, code: '' };
+    case 'Agent': case 'Task': return { text: `Delegating to a subagent: ${d}`, code: '' };
+    case 'Skill': return { text: `Using the ${d} skill`, code: '' };
+    case 'AskUserQuestion': return { text: `Asking you: ${d}`, code: '' };
+    case 'ExitPlanMode': return { text: 'Plan ready for your review', code: '' };
+    case 'TaskStop': return { text: 'Stopping a background task', code: '' };
+  }
+  if (server === 'computer') {
+    const t = { screenshot: 'Looking at your screen', zoom: 'Zooming in on your screen', app_screenshot: 'Looking at an app', request_access: 'Asking for screen access',
+      request_full_control: 'Asking to take the screen', release_full_control: 'Handing the screen back', open_application: 'Opening an app',
+      list_apps: 'Checking which apps are open', type: 'Typing', key: 'Pressing keys', left_click: 'Clicking', double_click: 'Double-clicking',
+      scroll: 'Scrolling', computer_batch: 'Using your mouse & keyboard', read_clipboard: 'Reading the clipboard', write_clipboard: 'Copying to the clipboard' }[tool];
+    return { text: t || (kind === 'appControl' ? 'Operating an app in the background' : `Screen: ${tool.replace(/_/g, ' ')}`), code: t && d === tool ? '' : d };
+  }
+  if (server === 'chrome' || server === 'browser') {
+    const where = d && /^https?:/.test(d) ? host(d) : d;
+    const t = { navigate: 'Opening', computer: 'Using the browser', browser_batch: 'Using the browser', preview_start: 'Opening a preview', read_page: 'Reading the page', get_page_text: 'Reading the page', find: 'Looking for', form_input: 'Filling in a form', javascript_tool: 'Running a check in the page', screenshot: 'Looking at the page' }[tool];
+    return { text: `${t || 'Browser: ' + tool.replace(/_/g, ' ')}${where && t !== 'Using the browser' && where.length < 60 ? ' ' + where : ''}`, code: '' };
+  }
+  if (server === 'ccd_turn') return { text: 'Updating the task list', code: '' };
+  if (server) return { text: `${server}: ${tool.replace(/_/g, ' ')}`, code: d };
+  return { text: label, code: d };
+}
+
 function feedRow(f) {
-  const c = f.ev === 'TOOL' ? (KIND[f.kind] ?? KIND.other) : (EVC[f.ev] ?? '#8aa4ad');
-  const who = f.agentId ? '' : f.agent ? `${f.agent}` : '';
-  return `<div class="fi" style="border-left-color:${c}"><span class="t">${hhmmss(f.t)}</span><span class="e" style="color:${c}">${esc(f.ev)}</span>
-    <span class="b"><span class="l">${esc(f.label)}</span>${who ? ` <span class="s">· ${esc(who)}</span>` : ''}<span class="d">${esc(f.detail)}</span></span></div>`;
+  const t = hhmmss(f.t);
+  if (f.ev === 'PROMPT') {
+    return `<div class="fi prompt"><div class="fh"><b>${f.kind === 'user' ? 'YOU' : esc(f.label.toUpperCase())}</b><span>${t}</span></div><div class="ft">${esc(f.detail)}</div></div>`;
+  }
+  if (f.ev === 'SAY') {
+    return `<div class="fi say"><div class="fh"><b>CLAUDE</b><span>${t}</span></div><div class="ft">${esc(f.detail)}</div></div>`;
+  }
+  if (f.ev === 'DONE') {
+    return `<div class="fi done"><div class="fh"><b>✓ DONE</b><span>${t}</span></div>${f.detail ? `<div class="ft">${esc(f.detail)}</div>` : ''}</div>`;
+  }
+  if (f.ev === 'TOOL') {
+    const c = KIND[f.kind] ?? KIND.other;
+    const { text, code } = describe(f.label, f.detail, f.kind);
+    const who = !f.agentId && f.agent ? `<span class="s">${esc(f.agent)} · </span>` : '';
+    return `<div class="fi tool" style="--k:${c}"><span class="t">${t}</span><span class="ic">${ICON[f.kind] ?? '•'}</span><span class="tx">${who}${esc(text)}${code ? ` <code>${esc(code)}</code>` : ''}</span></div>`;
+  }
+  const c = EVC[f.ev] ?? '#8aa4ad';
+  return `<div class="fi ev" style="--k:${c}"><span class="t">${t}</span><span class="tag">${esc(f.ev)}</span><span class="tx">${esc(f.label)}${f.detail ? ` <i>· ${esc(f.detail)}</i>` : ''}</span></div>`;
 }
 function addFeed(f) {
   feedItems.push(f);
@@ -608,7 +668,8 @@ function renderTop() {
   else if (snap?.control?.active) { sub = snap.control.executing ? `${snap.control.label} · ${snap.control.detail}` : 'Holding the screen between actions'; meta = snap.control.session; }
   else if (lead) {
     if (lead.phase === 'waiting') sub = lead.waitReason || 'Waiting for your response';
-    else if (lead.tool) sub = `${lead.tool}${lead.detail ? ' · ' + lead.detail : ''}`;
+    else if (lead.narration && now() - lead.narrationAt < 90000 && lead.narrationAt >= (lead.lastPromptAt || 0)) sub = lead.narration;
+    else if (lead.tool) sub = describe(lead.tool, lead.detail, lead.kind).text;
     else if (lead.phase === 'done' && lead.lastMessage) sub = lead.lastMessage;
     meta = `${lead.name.toUpperCase()} · ${dur(now() - lead.phaseSince)} IN STATE`;
   }

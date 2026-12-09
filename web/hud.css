@@ -286,3 +286,36 @@ body.busy .alarm-num { color: var(--red); font-size: 84px; padding-top: 0; }
 @media (max-width: 1400px) { .brand-name { font-size: 16px; letter-spacing: 2px; } .chip { font-size: 13px; letter-spacing: 3px; padding: 7px 12px 4px; } .stat b { font-size: 22px; } .stat span { font-size: 10px; } .clock { font-size: 18px; } }
 @media (max-width: 1240px) { .brand > div:last-child { display: none; } .link { display: none; } .lim { padding: 2px 6px 2px 3px; } .lim svg { width: 24px; height: 24px; } }
 @media (max-width: 1080px) { .clock { display: none; } .stat span { font-size: 9px; } }
+
+/* ---- plain-English telemetry ---- */
+.fi { display: block; grid-template-columns: none; padding: 3px 12px; }
+.fi .t { color: rgba(190,235,255,.32); font-size: 9.5px; margin-right: 6px; }
+.fi.tool, .fi.ev { display: flex; align-items: baseline; gap: 0; white-space: nowrap; overflow: hidden; border-left-color: color-mix(in srgb, var(--k) 70%, transparent); }
+.fi .ic { color: var(--k); width: 14px; flex: none; text-align: center; margin-right: 5px; font-size: 10px; }
+.fi .tx { overflow: hidden; text-overflow: ellipsis; color: rgba(216,246,255,.78); font: 11px -apple-system, sans-serif; }
+.fi .tx code, .sess-now code { font: 9.5px var(--mono); color: rgba(190,235,255,.4); }
+.fi .tx i { font-style: normal; color: rgba(190,235,255,.5); }
+.fi .tx .s { color: var(--violet); }
+.fi .tag { color: var(--k); font: 600 9px var(--mono); letter-spacing: 1px; margin-right: 7px; flex: none; }
+.fi .fh { display: flex; gap: 8px; align-items: baseline; font: 9px var(--mono); letter-spacing: 1.5px; color: rgba(190,235,255,.4); }
+.fi .fh b { font-weight: 700; }
+.fi .ft { margin-top: 2px; font: 12px/1.4 -apple-system, sans-serif; color: #e9fbff; display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
+.fi.say { padding: 6px 12px; border-left-color: rgba(77,232,255,.55); }
+.fi.say .fh b { color: var(--cyan); }
+.fi.say .ft { -webkit-line-clamp: 5; }
+.fi.prompt { margin: 6px 0 2px; padding: 7px 12px; border-left: 3px solid #fff; background: rgba(255,255,255,.06); }
+.fi.prompt .fh b { color: #fff; }
+.fi.prompt .ft { font-weight: 600; font-size: 12.5px; color: #fff; -webkit-line-clamp: 4; }
+.fi.done { padding: 6px 12px; border-left-color: var(--green); background: rgba(77,255,158,.05); }
+.fi.done .fh b { color: var(--green); }
+.fi.done .ft { -webkit-line-clamp: 4; color: rgba(233,251,255,.85); }
+.lane .pin { margin: -2px 0 8px; padding: 6px 9px; border-left: 3px solid #fff; background: rgba(255,255,255,.07); }
+.lane .pin .fh { display: flex; justify-content: space-between; font: 8.5px var(--mono); letter-spacing: 1.5px; color: rgba(190,235,255,.45); }
+.lane .pin .fh b { color: #fff; }
+.lane .pin .ft { margin-top: 2px; font: 600 12px/1.35 -apple-system, sans-serif; color: #fff; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.sess-msg.prompt { color: #fff; font-weight: 600; -webkit-line-clamp: 2; }
+.sess-say { margin-top: 5px; font-size: 11.5px; line-height: 1.35; color: rgba(233,251,255,.88); border-left: 2px solid var(--c); padding-left: 7px;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.ro-sub { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.4; font-family: -apple-system, sans-serif; font-size: 14px; }
+/* Side panels read ~1.5pt larger. zoom scales every font in them while the panel keeps its width. */
+.sessions, .lane-grid { zoom: 1.14; }

@@ -133,6 +133,13 @@ final class Session {
     var history: [(Date, Phase)] = []
     var endedAt: Date?
     var effort = ""
+    var lastPromptAt: Date?
+    var lastNarration = ""
+    var narrationAt: Date?
+    // Transcript tail: Claude's plain-English chat text, read from the session's own JSONL file.
+    var transcriptPath = ""
+    var tailOffset: UInt64 = 0
+    var tailBuffer = Data()
     var usage: [String: Any] = [:]     // context/model/cost from the agent-hud-usage mod
     var usageAt: Date?
 
@@ -228,6 +235,14 @@ struct FeedItem {
 
 func ms(_ d: Date) -> Double { (d.timeIntervalSince1970 * 1000).rounded() }
 
+/// Markdown → plain text for the HUD (bold, code ticks, link syntax, list bullets).
+func clean(_ s: String) -> String {
+    var t = s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+    t = t.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+    t = t.replacingOccurrences(of: #"(?m)^\s*(#{1,6}|[-*]|\d+\.)\s+"#, with: "", options: .regularExpression)
+    return t.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 func oneLine(_ s: String, _ max: Int = 110) -> String {
     let flat = s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\t", with: " ")
         .trimmingCharacters(in: .whitespaces)
@@ -261,9 +276,12 @@ final class Monitor {
     var onSpeak: ((String, String, Voice.Priority) -> Void)?
     private func speak(_ t: String, _ cat: String, _ p: Voice.Priority = .normal) { onSpeak?(t, cat, p) }
 
+    private var tailTimer: Timer?
+
     init() {
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer!, forMode: .common)
+        tailTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in self?.tailTranscripts() }
     }
 
     var activeGate: Gate? { gates.first }
@@ -287,6 +305,12 @@ final class Monitor {
         if let cwd = j["cwd"] as? String, !cwd.isEmpty, s.cwd.isEmpty || ev == "SessionStart" { s.cwd = cwd }
         if let pm = j["permission_mode"] as? String { s.permissionMode = pm }
         if let ef = j["effort"] as? [String: Any], let lvl = ef["level"] { s.effort = "\(lvl)" }
+        if (j["agent_id"] as? String ?? "").isEmpty, let tp = j["transcript_path"] as? String, !tp.isEmpty, tp != s.transcriptPath {
+            s.transcriptPath = tp
+            // Start at the end: only narration from now on, not the whole history.
+            s.tailOffset = (try? FileManager.default.attributesOfItem(atPath: tp)[.size] as? UInt64) ?? 0
+            s.tailBuffer = Data()
+        }
         s.lastEvent = Date()
         if s.phase == .ended && ev != "SessionEnd" { s.endedAt = nil; s.setPhase(.idle) }
         let agentId = (j["agent_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -307,7 +331,9 @@ final class Monitor {
         case "UserPromptSubmit":
             if control.sessionId == sid { endControl() }
             s.inflight.removeAll()
-            s.lastPrompt = oneLine(j["prompt"] as? String ?? "", 220)
+            s.lastPrompt = oneLine(j["prompt"] as? String ?? "", 400)
+            s.lastPromptAt = Date()
+            s.lastNarration = ""
             s.lastMessage = ""
             s.waitReason = ""
             s.setPhase(.thinking)
@@ -347,7 +373,9 @@ final class Monitor {
             s.lastMessage = oneLine(j["last_assistant_message"] as? String ?? "", 280)
             s.waitReason = ""
             s.setPhase(.done)
-            push(s, nil, "DONE", "stop", "Turn complete", s.lastMessage)
+            let finalText = clean(j["last_assistant_message"] as? String ?? "")
+            // The final reply usually also arrives as narration; don't print it twice.
+            push(s, nil, "DONE", "stop", "Turn complete", s.lastNarration.hasPrefix(String(finalText.prefix(60))) && !finalText.isEmpty ? "" : finalText, max: 700)
             speak("\(spoken(s.name)) is done.", "done")
             if !s.lastMessage.isEmpty { speak(firstSentence(j["last_assistant_message"] as? String ?? s.lastMessage), "summary", .low) }
             sound("Glass")
@@ -593,8 +621,8 @@ final class Monitor {
         }
     }
 
-    private func push(_ s: Session, _ agent: String?, _ ev: String, _ kind: String, _ label: String, _ detail: String, agentId: String? = nil) {
-        let item = FeedItem(t: Date(), sid: s.id, session: s.name, agent: agent, agentId: agentId, ev: ev, kind: kind, label: label, detail: oneLine(detail))
+    private func push(_ s: Session, _ agent: String?, _ ev: String, _ kind: String, _ label: String, _ detail: String, agentId: String? = nil, max: Int = 110) {
+        let item = FeedItem(t: Date(), sid: s.id, session: s.name, agent: agent, agentId: agentId, ev: ev, kind: kind, label: label, detail: oneLine(detail, max))
         feed.append(item)
         if feed.count > 400 { feed.removeFirst(feed.count - 400) }
         onFeed?(item)
@@ -625,7 +653,7 @@ final class Monitor {
         func str(_ k: String) -> String? { (i[k] as? String).flatMap { $0.isEmpty ? nil : $0 } }
         func base(_ p: String) -> String { (p as NSString).lastPathComponent }
         switch tool {
-        case "Bash", "PowerShell": return oneLine(str("description") ?? str("command") ?? "")
+        case "Bash", "PowerShell": return str("description").map { oneLine($0) } ?? "$ " + oneLine(str("command") ?? "")
         case "Edit", "Write", "MultiEdit", "Read": return base(str("file_path") ?? "")
         case "NotebookEdit": return base(str("notebook_path") ?? "")
         case "Grep", "Glob": return oneLine(str("pattern") ?? "")
@@ -656,6 +684,43 @@ final class Monitor {
         }
         for k in ["url", "action", "query", "text", "name", "path", "title"] { if let v = str(k) { return oneLine(v) } }
         return ""
+    }
+
+    // MARK: narration (transcript tail)
+
+    /// Reads whatever the session appended to its transcript since last time and posts Claude's chat text.
+    func tailTranscripts() {
+        var dirty = false
+        for s in sessions.values where !s.transcriptPath.isEmpty && s.phase != .ended {
+            guard let fh = FileHandle(forReadingAtPath: s.transcriptPath) else { continue }
+            defer { try? fh.close() }
+            let size = (try? fh.seekToEnd()) ?? 0
+            if size < s.tailOffset { s.tailOffset = size; s.tailBuffer = Data(); continue }   // rewritten
+            if size == s.tailOffset { continue }
+            try? fh.seek(toOffset: s.tailOffset)
+            let chunk = (try? fh.read(upToCount: Int(min(size - s.tailOffset, 8 << 20)))) ?? Data()
+            s.tailOffset += UInt64(chunk.count)
+            s.tailBuffer.append(chunk)
+            while let nl = s.tailBuffer.firstIndex(of: 0x0A) {
+                let line = s.tailBuffer.subdata(in: s.tailBuffer.startIndex..<nl)
+                s.tailBuffer.removeSubrange(s.tailBuffer.startIndex...nl)
+                guard line.count < 4 << 20, line.range(of: Data("\"type\":\"assistant\"".utf8)) != nil,
+                      let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                      d["isSidechain"] as? Bool != true,
+                      let blocks = (d["message"] as? [String: Any])?["content"] as? [[String: Any]] else { continue }
+                for b in blocks where b["type"] as? String == "text" {
+                    let text = clean(b["text"] as? String ?? "")
+                    guard !text.isEmpty else { continue }
+                    if !s.lastMessage.isEmpty, text.hasPrefix(String(s.lastMessage.prefix(60))), s.phase == .done { continue }
+                    s.lastNarration = oneLine(text, 400)
+                    s.narrationAt = Date()
+                    push(s, nil, "SAY", "narration", "Claude", text, max: 700)
+                    dirty = true
+                }
+            }
+            if s.tailBuffer.count > 16 << 20 { s.tailBuffer = Data() }
+        }
+        if dirty { changed() }
     }
 
     // MARK: usage (pushed by the agent-hud-usage mod)
@@ -689,6 +754,7 @@ final class Monitor {
                 "inflight": s.inflight.count, "toolCount": s.toolCount, "errorCount": s.errorCount,
                 "lastPrompt": s.lastPrompt, "lastMessage": s.lastMessage, "waitReason": s.waitReason,
                 "mode": s.permissionMode, "kinds": s.kindCounts, "effort": s.effort,
+                "transcript": (s.transcriptPath as NSString).lastPathComponent, "lastPromptAt": s.lastPromptAt.map(ms) ?? 0, "narration": s.lastNarration, "narrationAt": s.narrationAt.map(ms) ?? 0,
                 "usage": s.usage, "usageAt": s.usageAt.map(ms) ?? 0,
                 "history": s.history.suffix(120).map { ["t": ms($0.0), "p": $0.1.rawValue] },
                 "agents": s.agentOrder.compactMap { s.agents[$0] }.suffix(12).map { a -> [String: Any] in
