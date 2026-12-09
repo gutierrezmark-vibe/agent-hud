@@ -34,7 +34,6 @@ const EVC = {
 // ───────────────────────── state ─────────────────────────
 let snap = null;
 const RC = Object.assign({ size: 100, glow: 100, motion: 100, off: false }, JSON.parse(localStorage.getItem('reactor') || '{}'));
-let rightShift = 0;
 let feedItems = [];
 let clockSkew = 0;
 const $ = (id) => document.getElementById(id);
@@ -215,9 +214,12 @@ function resize() {
   composer.setSize(w, h);
   bloom.setSize(w, h);
   camera.aspect = w / h;
-  // Center the reactor in the free area between the top bar and the bottom panels.
-  const shift = (232 + 14 - 64) / 2 + 40;
-  camera.setViewOffset(w, h, rightShift / 2, shift, w, h);
+  // Center the reactor in the free area between the side columns, the top bar and the bottom panels.
+  const bottom = parseFloat(getComputedStyle(document.body).getPropertyValue('--bottom')) || 118;
+  const rw = $('rightcol').getBoundingClientRect().width, lw = document.querySelector('.left').getBoundingClientRect().width;
+  camera.setViewOffset(w, h, (rw - lw) / 2, (bottom + 14 - 64) / 2 + 40, w, h);
+  // Lanes fill the window: no room left for the reactor and its readout, so hide them (status stays in the top bar).
+  document.body.classList.toggle('no-center', w - rw - lw - 28 < 320);
   camera.zoom = RC.size / 100;
   camera.updateProjectionMatrix();
   sizeCanvas($('lanes')); sizeCanvas($('spark'));
@@ -302,10 +304,42 @@ function sizeCanvas(c) {
   c.height = Math.max(1, r.height * devicePixelRatio);
 }
 
+const ACTIVE = new Set(['thinking', 'working', 'observing', 'browsing', 'operating', 'arming', 'control', 'waiting', 'compacting']);
+const IDLE_AFTER = 30 * 60000;   // a chat with no activity for 30 minutes is history: its lane and card are hidden
+const AGENT_AFTER = 120000;      // a finished subagent's lane goes 2 minutes after it finishes
+const pinned = new Set();        // chats you asked to see anyway (click its session card)
+let showIdle = false;            // list idle chats on the left too (click "idle chats hidden")
+/** Time since the chat last did anything (tool, prompt, reply, narration). */
+const idleFor = (s) => now() - Math.max(s.lastEvent || 0, s.narrationAt || 0);
+/** Idle for 30+ minutes, even if it still claims to be thinking (an interrupted turn). A chat waiting on you never counts as idle. */
+const isStale = (s) => s.phase !== 'waiting' && idleFor(s) >= IDLE_AFTER;
+const isLive = (s) => ACTIVE.has(s.phase) && !isStale(s);
+/** Nothing to show: on standby (no turn since the HUD started) or nothing in its feed. Comes back as soon as it starts working. */
+const isDormant = (s) => !ACTIVE.has(s.phase) && (s.phase === 'idle' || s.phase === 'ended' || !(laneFeeds.get(s.id + '|main') || []).length);
+/** Hidden from the lanes and the session list: idle 30+ min, or dormant. */
+const isHidden = (s) => isStale(s) || isDormant(s);
+const laneShown = (s) => pinned.has(s.id) || !isHidden(s);
+const ago = (ms) => ms < 60000 ? `${Math.floor(ms / 1000)}s ago` : ms < 3600000 ? `${Math.floor(ms / 60000)}m ago` : `${Math.floor(ms / 3600000)}h ${Math.floor((ms % 3600000) / 60000)}m ago`;
+/** The chat's own name (saved title or first message); the folder name if the app has not seen it yet. */
+const chatName = (s) => s.chatTitle || s.name;
+const ctxPct = (s) => {
+  const c = s.usage?.context; if (!c) return null;
+  return Math.round((c.tokens / (c.autocompactAt && c.autocompactAt < c.window ? c.autocompactAt : c.window)) * 100);
+};
+/** What the session is doing right now, in plain words. */
+const doingNow = (s) => s.phase === 'waiting' ? '⚑ ' + (s.waitReason || 'Waiting for your response')
+  : '▶ ' + (s.tool ? describe(s.tool, s.detail, s.kind).text : (PHASE[s.phase] ?? PHASE.idle).label);
+
+/** Compact session cards: live ones first and bright, finished ones dimmed below. */
 function renderSessions() {
   const box = $('sessions');
-  const list = (snap?.sessions ?? []).filter((s) => s.phase !== 'ended' || now() - s.lastEvent < 60000);
+  const all = (snap?.sessions ?? []).filter((s) => s.phase !== 'ended' || now() - s.lastEvent < 60000)
+    .sort((a, b) => (isLive(b) - isLive(a)) || (isStale(a) - isStale(b)) || (rank(b.phase) - rank(a.phase)) || (b.lastEvent - a.lastEvent));
+  const stale = all.filter((s) => isHidden(s) && !pinned.has(s.id));
+  const list = showIdle ? all : all.filter((s) => !stale.includes(s));
+  const more = stale.length ? `<div class="sess-more" data-more>${stale.length} idle or empty chat${stale.length > 1 ? 's' : ''} hidden · <b>${showIdle ? 'hide' : 'show'}</b></div>` : '';
   if (!list.length) {
+    if (more) { box.innerHTML = `<div class="empty">Nothing running right now.</div>${more}`; return; }
     box.innerHTML = `<div class="empty">NO LIVE SESSIONS<br><br>Every Claude Code session on this Mac reports here through
       <b>hooks</b>: tool calls, thinking, permission prompts, subagents and screen control arrive as they happen.<br><br>
       Nothing here costs tokens. Start or continue a Claude session to light it up.</div>`;
@@ -313,54 +347,27 @@ function renderSessions() {
   }
   box.innerHTML = list.map((s) => {
     const P = PHASE[s.phase] ?? PHASE.idle;
-    const c = P.c;
+    const live = isLive(s);
     const hot = ['arming', 'control', 'waiting'].includes(s.phase);
-    const dsc = s.tool ? describe(s.tool, s.detail, s.kind) : null;
-    const now_ = dsc ? `<span class="k">▸</span><span class="d" style="color:var(--text)">${esc(dsc.text)}${dsc.code ? ` <code>${esc(dsc.code)}</code>` : ''}</span>`
-      : `<span class="k">▸</span><span class="d">${esc(P.label)}</span>`;
-    const said = s.narration && s.narrationAt >= (s.lastPromptAt || 0) && s.phase !== 'done' ? `<div class="sess-say">${esc(s.narration)}</div>` : '';
-    const wait = s.phase === 'waiting' ? `<div class="sess-wait">⚑ ${esc(s.waitReason || 'Waiting for your response')}</div>` : '';
-    const msg = s.lastMessage && (s.phase === 'done' || s.phase === 'error') ? `<div class="sess-msg"><b>Claude:</b> ${esc(s.lastMessage)}</div>`
-      : s.lastPrompt ? `<div class="sess-msg prompt"><b>You:</b> ${esc(s.lastPrompt)}</div>` : '';
-    const agents = (s.agents || []).filter((a) => !a.ended || now() - a.ended < 120000).slice(-5).map((a) =>
-      `<div class="agent ${a.ended ? 'done' : ''}"><i></i><span class="t">${esc(a.type)}</span><span class="d">${esc(a.desc)}${a.tools ? ` · ${a.tools} tools` : ''}${!a.ended && a.last ? ` · ${esc(a.last)}` : ''}</span></div>`).join('');
-    return `<div class="sess ${hot ? 'hot' : ''}" style="--c:${c}">
-      <div class="sess-h"><div class="sess-name">${esc(s.name)}</div><div class="sess-phase">${esc(s.title)}</div><div class="sess-time">${dur(now() - s.phaseSince)}</div></div>
-      ${msg}<div class="sess-now">${now_}</div>${said}${wait}
-      ${contextBlock(s)}
-      <div class="sess-bar">${historyBar(s)}</div>
-      <div class="sess-stats"><span>TOOLS <b>${s.toolCount}</b></span><span>ERR <b>${s.errorCount}</b></span><span>AGENTS <b>${(s.agents || []).length}</b></span><span>UP <b>${dur(now() - s.started)}</b></span>${s.mode ? `<span>${esc(s.mode.toUpperCase())}</span>` : ''}</div>
+    const line = live ? `${doingNow(s)} · ${dur(now() - s.phaseSince)}` : isStale(s) ? `Idle · last activity ${ago(idleFor(s))}`
+      : s.phase === 'done' ? `✓ Done ${ago(now() - s.phaseSince)}` : P.label;
+    const cp = ctxPct(s);
+    const sub = [esc(s.name), cp != null ? `<span style="color:${pctColor(cp)}">CTX ${cp}%</span>` : '',
+      s.usage?.costUsd != null ? '$' + Number(s.usage.costUsd).toFixed(2) : '', `${s.toolCount} tools`].filter(Boolean).join(' · ');
+    const agents = (s.agents || []).filter((a) => !a.ended).slice(-3).map((a) =>
+      `<div class="agent"><i></i><span class="t">${esc(a.type)}</span><span class="d">${esc(a.desc)}</span></div>`).join('');
+    const shown = laneShown(s), pin = pinned.has(s.id);
+    const tip = pin ? 'Lane pinned: click to let it hide again' : shown ? 'Click to keep its lane showing' : 'Lane hidden: click to show it';
+    return `<div class="sess ${live ? 'live' : 'idle'} ${isStale(s) ? 'stale' : ''} ${hot ? 'hot' : ''} ${pin ? 'pinned' : ''}" data-sid="${esc(s.id)}" style="--c:${P.c}" title="${esc(tip)} · ${esc(s.cwd)}">
+      <div class="sess-h"><i class="dot"></i><div class="sess-name">${esc(chatName(s))}</div><div class="sess-phase">${esc(s.title)}</div></div>
+      <div class="sess-now">${esc(line)}${!shown ? ' · <span class="lane-off">hidden</span>' : pin ? ' · <span class="lane-pin">pinned</span>' : ''}</div><div class="sess-sub">${sub}</div>
       ${agents ? `<div class="agents">${agents}</div>` : ''}
     </div>`;
-  }).join('');
+  }).join('') + more;
 }
 
-const tk = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n ?? 0);
 const pctColor = (p) => p >= 90 ? '#ff3b30' : p >= 75 ? '#ffb02e' : p >= 50 ? '#ffd166' : '#4de8ff';
-const CAT = ['#4d8dff', '#ff7a3d', '#3ec99a', '#9aa4ad', '#a58bff', '#6b7680', '#ff4fd8', '#ffd166'];
 const clockTime = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); };
-
-/** Context window, model/effort, cost and prompt-cache state for one session. */
-function contextBlock(s) {
-  const u = s.usage || {}, c = u.context;
-  const model = u.model ? String(u.model).replace(/^claude-/, '').replace(/-(\d)-(\d)/, ' $1.$2') : '';
-  const meta = [model && `<span><b>${esc(model)}</b>${s.effort ? ' · ' + esc(s.effort) : ''}</span>`];
-  if (u.costUsd != null) meta.push(`<span>COST <b>$${Number(u.costUsd).toFixed(2)}</b></span>`);
-  if (u.cache) {
-    const left = u.cache.expiresAt ? u.cache.expiresAt - now() : 0;
-    meta.push(u.cache.warm && left > 0 ? `<span>CACHE <b>warm ${dur(left)}</b></span>` : `<span class="cold">CACHE cold — next message rereads ${c ? tk(c.tokens) : 'it'}</span>`);
-  }
-  if (!c) return meta.some(Boolean) ? `<div class="ctx-m">${meta.filter(Boolean).join('')}</div>` : '';
-  // Like Claude's own Context meter: measured against the auto-compact point when it is below the model window.
-  const limit = c.autocompactAt && c.autocompactAt < c.window ? c.autocompactAt : c.window;
-  const pct = Math.round((c.tokens / limit) * 100);
-  const cats = (c.categories || []).filter((x) => x.tokens > 0 && !/deferred|free space|autocompact buffer/i.test(x.name));
-  const segs = cats.length ? cats.map((x, i) => `<i title="${esc(x.name)} ${tk(x.tokens)}" style="width:${Math.min(100, (x.tokens / limit) * 100)}%;background:${CAT[i % CAT.length]}"></i>`).join('')
-    : `<i style="width:${Math.min(100, pct)}%;background:${pctColor(pct)}"></i>`;
-  const mark = '';
-  return `<div class="ctx"><div class="ctx-h"><span>CONTEXT <b style="color:${pctColor(pct)}">${pct}%</b></span><span title="model window ${tk(c.window)}">${tk(c.tokens)} / ${tk(limit)}${limit < c.window ? ' · auto-compact' : ''}</span></div>
-    <div class="ctx-bar">${segs}${mark}</div><div class="ctx-m">${meta.filter(Boolean).join('')}</div></div>`;
-}
 
 function renderLimits() {
   const L = snap?.limits ?? [];
@@ -372,19 +379,6 @@ function renderLimits() {
   }).join('');
 }
 
-function historyBar(s) {
-  const span = 5 * 60000, end = now(), start = end - span;
-  const h = s.history || [];
-  let out = '';
-  for (let i = 0; i < h.length; i++) {
-    const a = Math.max(start, h[i].t), b = Math.min(end, i + 1 < h.length ? h[i + 1].t : end);
-    if (b <= a) continue;
-    out += `<i style="width:${((b - a) / span) * 100}%;background:${(PHASE[h[i].p] ?? PHASE.idle).c}"></i>`;
-  }
-  const first = h.length ? Math.max(start, h[0].t) : end;
-  return `<i style="width:${((first - start) / span) * 100}%"></i>` + out;
-}
-
 const laneKey = (f) => f.sid + '|' + (f.agentId || 'main');
 const laneFeeds = new Map();   // laneKey -> items
 function storeFeed(f) {
@@ -393,51 +387,57 @@ function storeFeed(f) {
   const a = laneFeeds.get(k); a.push(f); if (a.length > 150) a.shift();
 }
 
-/** Every live session gets a lane; every running (or just-finished) subagent gets its own. */
+/** One lane per chat and one per subagent, side by side, in a fixed order:
+ *  chats in the order they started, each followed by its own subagents. Lanes not in use hide (see laneShown). */
 function activeLanes() {
   const out = [];
   for (const s of snap?.sessions ?? []) {
     if (s.phase === 'ended' && now() - s.lastEvent > 30000) continue;
-    out.push({ key: s.id + '|main', s, a: null });
-    for (const a of s.agents || []) if (!a.ended || now() - a.ended < 30000) out.push({ key: s.id + '|' + a.id, s, a });
+    if (laneShown(s)) out.push({ key: s.id + '|main', s, a: null, live: isLive(s) });
+    for (const a of s.agents || []) if ((!a.ended && !isStale(s)) || now() - a.ended < AGENT_AFTER) out.push({ key: s.id + '|' + a.id, s, a, live: !a.ended });
   }
   return out;
 }
 
+/** Panel heading: which chat this is, what it is doing now (or that it finished), and where it runs. */
 function laneHead(L) {
   const { s, a } = L;
   const P = PHASE[s.phase] ?? PHASE.idle;
   const items = laneFeeds.get(L.key) || [];
   const rate = items.filter((f) => f.t > now() - 60000).length;
   if (a) {
-    const st = a.ended ? 'DONE' : 'RUNNING';
-    return `<div class="lh1"><div class="ln">${esc(s.name)} <small>› ${esc(a.type)}</small></div><div class="lp" style="--c:${a.ended ? '#4dff9e' : '#b48cff'};color:var(--c);border-color:var(--c)">${st}</div><div class="lr">${rate}/m</div></div>
-      <div class="lh2"><b>${a.tools} tools</b> · ${esc(a.desc)}${!a.ended && a.last ? ` · now ${esc(a.last)}` : ''} · ${dur((a.ended || now()) - a.started)}</div>`;
+    const st = !a.ended ? `▶ ${a.last ? describe(a.last, a.lastDetail, '').text : 'Working'} · ${dur(now() - a.started)}`
+      : `✓ Finished ${dur(now() - a.ended)} ago · took ${dur(a.ended - a.started)}`;
+    return `<div class="lh1"><i class="dot"></i><div class="ln"><small>SUBAGENT</small>${esc(a.type)}: ${esc(a.desc)}</div><div class="lp">${a.ended ? 'DONE' : 'RUNNING'}</div></div>
+      <div class="lh2"><span class="st">${esc(st)}</span><span class="in">in ${esc(chatName(s))} · ${a.tools} tools · ${rate}/m</span></div>`;
   }
-  const doing = s.phase === 'waiting' ? (s.waitReason || 'Waiting for your response') : s.tool ? describe(s.tool, s.detail, s.kind).text : P.label;
-  const cx = s.usage?.context;
-  const cp = cx ? Math.round((cx.tokens / (cx.autocompactAt && cx.autocompactAt < cx.window ? cx.autocompactAt : cx.window)) * 100) : null;
-  const pin = s.lastPrompt ? `<div class="pin"><div class="fh"><b>YOUR PROMPT</b><span>${s.lastPromptAt ? dur(now() - s.lastPromptAt) + ' ago' : ''}</span></div><div class="ft">${esc(s.lastPrompt)}</div></div>` : '';
-  return pin + `<div class="lh1"><div class="ln">${esc(s.name)}</div>${cp != null ? `<div class="ctxp" style="color:${pctColor(cp)}" title="context used">CTX ${cp}%</div>` : ''}<div class="lp">${esc(s.title)}</div><div class="lr">${rate}/m</div></div>
-    <div class="lh2"><b>${s.toolCount} tools</b> · ${esc(doing)}</div>`;
+  const st = L.live ? `${doingNow(s)} · ${dur(now() - s.phaseSince)}` : isStale(s) ? `Idle · last activity ${ago(idleFor(s))}`
+    : s.phase === 'done' ? `✓ Finished ${dur(now() - s.phaseSince)} ago` : P.label;
+  const cp = ctxPct(s);
+  return `<div class="lh1"><i class="dot"></i><div class="ln" title="${esc(s.cwd)}">${esc(chatName(s))}</div>${cp != null ? `<div class="ctxp" style="color:${pctColor(cp)}" title="context used">CTX ${cp}%</div>` : ''}<div class="lp">${esc(s.title)}</div></div>
+    <div class="lh2"><span class="st">${esc(st)}</span><span class="in">${esc(s.name)} · ${s.toolCount} tools · ${rate}/m</span></div>`;
+}
+
+/** The newest line of a live panel is "now"; every other line is earlier. */
+function markNow(el) {
+  const live = el.classList.contains('live');
+  el.querySelectorAll('.feed > .fi').forEach((r, i) => r.classList.toggle('now', live && i === 0));
 }
 
 function renderLanes() {
-  const grid = $('laneGrid');
+  const grid = $('laneGrid'), row = $('liveGrid');
   const lanes = activeLanes();
   $('laneCount').textContent = lanes.length;
-  const cols = lanes.length > 8 ? 3 : lanes.length > 3 ? 2 : 1;
-  const prevCols = Number(grid.style.getPropertyValue('--cols') || 1);
-  if (cols !== prevCols) {
-    grid.style.setProperty('--cols', cols);
-    document.body.style.setProperty('--rw', cols === 1 ? 'var(--side)' : `calc(var(--side) * ${cols} - ${(cols - 1) * 40}px)`);
-    rightShift = Math.max(0, document.getElementById('rightcol').getBoundingClientRect().width + 14 - parseFloat(getComputedStyle(document.body).getPropertyValue('--side')));
+  // The feed column widens with each lane (see --rw in hud.css); past what fits, the row scrolls sideways.
+  const n = Math.max(1, lanes.length);
+  if (String(n) !== document.documentElement.style.getPropertyValue('--n')) {
+    document.documentElement.style.setProperty('--n', n);
     resize();
   }
   const want = new Set(lanes.map((l) => l.key));
-  for (const el of [...grid.children]) if (!want.has(el.dataset.key)) el.remove();
+  for (const el of [...grid.querySelectorAll('.lane')]) if (!want.has(el.dataset.key)) el.remove();
   lanes.forEach((L, i) => {
-    let el = grid.querySelector(`[data-key="${CSS.escape(L.key)}"]`);
+    let el = row.querySelector(`.lane[data-key="${CSS.escape(L.key)}"]`);
     if (!el) {
       el = document.createElement('section');
       el.className = 'panel lane' + (L.a ? ' lane-agent' : '');
@@ -446,13 +446,17 @@ function renderLanes() {
       const items = laneFeeds.get(L.key) || [];
       el.querySelector('.feed').innerHTML = items.length ? items.slice(-80).reverse().map(feedRow).join('') : '<div class="lane-empty">No events yet on this line of work.</div>';
     }
-    if (grid.children[i] !== el) grid.insertBefore(el, grid.children[i] || null);
+    if (row.children[i] !== el) row.insertBefore(el, row.children[i] || null);
     const P = PHASE[L.s.phase] ?? PHASE.idle;
-    if (!L.a) el.style.setProperty('--c', P.c);
+    el.style.setProperty('--c', L.a ? (L.a.ended ? '#4dff9e' : '#b48cff') : P.c);
+    el.classList.toggle('live', L.live);
     el.classList.toggle('hot', !L.a && ['arming', 'control', 'waiting'].includes(L.s.phase));
     el.querySelector('.lh').innerHTML = laneHead(L);
+    markNow(el);
   });
-  if (!lanes.length) grid.innerHTML = '<section class="panel lane"><div class="lane-empty">Each session and subagent gets its own telemetry panel here while it runs.</div></section>';
+  if (!lanes.length) row.innerHTML = `<section class="panel lane lane-none"><div class="lane-empty">${(snap?.sessions ?? []).length
+    ? 'Nothing running right now. A lane appears as soon as a chat starts working, and tucks itself away after 30 minutes without activity.<br><br>Click a session on the left to bring its lane back.'
+    : 'Each chat and subagent gets its own live lane here while it runs.'}</div></section>`;
 }
 
 const ICON = { shell: '❯', edit: '✎', read: '≡', search: '⌕', web: '◍', agent: '◆', ask: '?', plan: '☰', skill: '✦', mcp: '⬡',
@@ -498,35 +502,38 @@ function describe(label, detail, kind) {
   return { text: label, code: d };
 }
 
+/** One feed line: time on the left, what happened on the right. */
 function feedRow(f) {
-  const t = hhmmss(f.t);
+  const t = `<span class="t">${hhmmss(f.t)}</span>`;
   if (f.ev === 'PROMPT') {
-    return `<div class="fi prompt"><div class="fh"><b>${f.kind === 'user' ? 'YOU' : esc(f.label.toUpperCase())}</b><span>${t}</span></div><div class="ft">${esc(f.detail)}</div></div>`;
+    return `<div class="fi prompt" style="--k:#ffffff">${t}<div class="b clamp"><span class="tag">${f.kind === 'user' ? 'YOU' : esc(f.label.toUpperCase())}</span>${esc(f.detail)}</div></div>`;
   }
   if (f.ev === 'SAY') {
-    return `<div class="fi say"><div class="fh"><b>CLAUDE</b><span>${t}</span></div><div class="ft">${esc(f.detail)}</div></div>`;
+    return `<div class="fi say" style="--k:#4de8ff">${t}<div class="b clamp"><span class="tag">CLAUDE</span>${esc(f.detail)}</div></div>`;
   }
   if (f.ev === 'DONE') {
-    return `<div class="fi done"><div class="fh"><b>✓ DONE</b><span>${t}</span></div>${f.detail ? `<div class="ft">${esc(f.detail)}</div>` : ''}</div>`;
+    return `<div class="fi done" style="--k:#4dff9e">${t}<div class="b clamp"><span class="tag">✓ DONE</span>${esc(f.detail || 'Turn complete')}</div></div>`;
   }
   if (f.ev === 'TOOL') {
     const c = KIND[f.kind] ?? KIND.other;
     const { text, code } = describe(f.label, f.detail, f.kind);
     const who = !f.agentId && f.agent ? `<span class="s">${esc(f.agent)} · </span>` : '';
-    return `<div class="fi tool" style="--k:${c}"><span class="t">${t}</span><span class="ic">${ICON[f.kind] ?? '•'}</span><span class="tx">${who}${esc(text)}${code ? ` <code>${esc(code)}</code>` : ''}</span></div>`;
+    return `<div class="fi tool one" style="--k:${c}">${t}<div class="b"><span class="ic">${ICON[f.kind] ?? '•'}</span>${who}${esc(text)}${code ? ` <code>${esc(code)}</code>` : ''}</div></div>`;
   }
   const c = EVC[f.ev] ?? '#8aa4ad';
-  return `<div class="fi ev" style="--k:${c}"><span class="t">${t}</span><span class="tag">${esc(f.ev)}</span><span class="tx">${esc(f.label)}${f.detail ? ` <i>· ${esc(f.detail)}</i>` : ''}</span></div>`;
+  return `<div class="fi ev one" style="--k:${c}">${t}<div class="b"><span class="tag">${esc(f.ev)}</span>${esc(f.label)}${f.detail ? ` <i>· ${esc(f.detail)}</i>` : ''}</div></div>`;
 }
 function addFeed(f) {
   feedItems.push(f);
   if (feedItems.length > 400) feedItems.shift();
   storeFeed(f);
-  const lane = $('laneGrid').querySelector(`[data-key="${CSS.escape(laneKey(f))}"] .feed`);
+  const el = $('laneGrid').querySelector(`.lane[data-key="${CSS.escape(laneKey(f))}"]`);
+  const lane = el?.querySelector('.feed');
   if (lane) {
     lane.querySelector('.lane-empty')?.remove();
     lane.insertAdjacentHTML('afterbegin', feedRow(f));
     while (lane.children.length > 80) lane.lastChild.remove();
+    markNow(el);
   } else if (snap) renderLanes();
   const color = f.ev === 'TOOL' ? (KIND[f.kind] ?? KIND.other) : (EVC[f.ev] ?? '#4de8ff');
   spawnComet(color);
@@ -571,11 +578,11 @@ function drawLanes() {
     if (m % 5 === 0) { g.fillStyle = 'rgba(190,235,255,.45)'; g.fillText(m === 15 ? 'now' : `-${15 - m}m`, x - 10 * dpr, H - axis / 2); }
   }
   if (!list.length) { g.fillStyle = 'rgba(190,235,255,.35)'; g.fillText('waiting for sessions…', padL + 10 * dpr, top + lanesH / 2); return; }
-  const lh = Math.min(30 * dpr, lanesH / list.length);
+  const lh = Math.min(22 * dpr, lanesH / list.length);
   list.forEach((s, i) => {
     const y = top + i * lh + lh * 0.18, h = lh * 0.64;
     g.fillStyle = 'rgba(216,246,255,.8)';
-    g.fillText(s.name.length > 14 ? s.name.slice(0, 13) + '…' : s.name, 8 * dpr, y + h / 2);
+    const nm = chatName(s); g.fillText(nm.length > 14 ? nm.slice(0, 13) + '…' : nm, 8 * dpr, y + h / 2);
     g.fillStyle = 'rgba(255,255,255,.03)'; g.fillRect(padL, y, W - padL - padR, h);
     const hist = s.history || [];
     for (let k = 0; k < hist.length; k++) {
@@ -601,7 +608,7 @@ function renderLegend() {
 function renderMix() {
   const tot = {};
   for (const s of snap?.sessions ?? []) for (const [k, v] of Object.entries(s.kinds || {})) tot[k] = (tot[k] || 0) + v;
-  const rows = Object.entries(tot).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const rows = Object.entries(tot).sort((a, b) => b[1] - a[1]).slice(0, 5);
   const sum = rows.reduce((a, [, v]) => a + v, 0);
   const max = Math.max(1, ...rows.map(([, v]) => v));
   $('toolTotal').textContent = `${Object.values(tot).reduce((a, b) => a + b, 0)} calls`;
@@ -656,7 +663,7 @@ function renderTop() {
   targetEnergy = P.e;
   $('topTitle').textContent = snap?.title ?? 'STANDBY';
   $('roTitle').textContent = snap?.title ?? 'STANDBY';
-  const live = (snap?.sessions ?? []).filter((s) => s.phase !== 'ended');
+  const live = (snap?.sessions ?? []).filter((s) => s.phase !== 'ended' && !isHidden(s));   // idle 30+ min or empty chats don't count
   const nAgents = live.reduce((a, s) => a + (s.agents || []).filter((x) => !x.ended).length, 0);
   setStat('sess', live.length, 'SESSION', 'SESSIONS');
   setStat('agent', nAgents, 'SUBAGENT', 'SUBAGENTS');
@@ -721,6 +728,13 @@ async function post(action, value) {
 document.addEventListener('click', (e) => {
   const a = e.target.closest('[data-act]'); if (a) post(a.dataset.act);
   const cd = e.target.closest('[data-cd]'); if (cd) post('countdown', Number(cd.dataset.cd));
+});
+$('sessions').addEventListener('click', (e) => {
+  if (e.target.closest('[data-more]')) { showIdle = !showIdle; renderSessions(); return; }
+  const c = e.target.closest('[data-sid]'); if (!c) return;
+  const id = c.dataset.sid;
+  if (pinned.has(id)) pinned.delete(id); else pinned.add(id);
+  renderSessions(); renderLanes();
 });
 document.addEventListener('change', (e) => { const s = e.target.closest('[data-set]'); if (s) post(s.dataset.set, s.checked); });
 

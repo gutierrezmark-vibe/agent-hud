@@ -38,7 +38,7 @@
 </header>
 
 <aside class="panel left">
-  <div class="ph"><span>ACTIVE SESSIONS</span><em id="sessHint">hooks · 0 tokens</em></div>
+  <div class="ph"><span>SESSIONS</span><em id="sessHint">live first</em></div>
   <div id="sessions" class="sessions"></div>
 </aside>
 
@@ -66,10 +66,10 @@
 
 <aside class="rightcol" id="rightcol">
   <div class="panel tele-head">
-    <div class="ph"><span>LIVE TELEMETRY</span><em><b id="laneCount">0</b> LINES · <span id="rate">0 ev/min</span></em></div>
+    <div class="ph"><span>LIVE FEED</span><em class="key"><i class="k-now"></i>NOW <i class="k-past"></i>EARLIER <i class="k-done"></i>DONE · <b id="laneCount">0</b> PANELS · <span id="rate">0 ev/min</span></em></div>
     <canvas id="spark" height="34"></canvas>
   </div>
-  <div class="lane-grid" id="laneGrid"></div>
+  <div class="lane-grid" id="laneGrid"><div class="live-grid" id="liveGrid"></div></div>
 </aside>
 
 <footer class="bottom">

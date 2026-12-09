@@ -142,6 +142,8 @@ final class Session {
     var tailBuffer = Data()
     var usage: [String: Any] = [:]     // context/model/cost from the agent-hud-usage mod
     var usageAt: Date?
+    /// The chat's own title: a saved custom title, else the start of its first message (what the chat app's sidebar shows).
+    var chatTitle = ""
 
     init(id: String) { self.id = id; history.append((Date(), .idle)) }
 
@@ -243,6 +245,52 @@ func clean(_ s: String) -> String {
     return t.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+/// The person's own words from a prompt: drops a leading "[Context from …]" block that some chat apps prepend,
+/// and returns "" for command / system messages that start with "<".
+func promptText(_ s: String) -> String {
+    var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    if t.hasPrefix("[Context from"), let r = t.range(of: "]\n\n") { t = String(t[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines) }
+    return t.hasPrefix("<") ? "" : t
+}
+
+/// Finds a chat's title in its transcript: the last saved custom title, else its first real user message.
+func transcriptTitle(_ path: String) -> String {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return "" }
+    defer { try? fh.close() }
+    let size = (try? fh.seekToEnd()) ?? 0
+    try? fh.seek(toOffset: 0)
+    // Whole file when it is a sensible size (custom titles can be anywhere); otherwise just the start.
+    let data = (try? fh.read(upToCount: Int(size <= 64 << 20 ? size : 4 << 20))) ?? Data()
+    func line(around r: Range<Data.Index>) -> Data {
+        let a = data[..<r.lowerBound].lastIndex(of: 0x0A).map { $0 + 1 } ?? data.startIndex
+        let b = data[r.upperBound...].firstIndex(of: 0x0A) ?? data.endIndex
+        return data.subdata(in: a..<b)
+    }
+    if let r = data.range(of: Data("\"customTitle\":\"".utf8), options: .backwards),
+       let o = try? JSONSerialization.jsonObject(with: line(around: r)) as? [String: Any],
+       let t = o["customTitle"] as? String, !t.trimmingCharacters(in: .whitespaces).isEmpty {
+        return oneLine(t, 80)
+    }
+    var start = data.startIndex, n = 0
+    while start < data.endIndex, n < 600 {
+        let end = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
+        let l = data.subdata(in: start..<end)
+        start = end < data.endIndex ? data.index(after: end) : end
+        n += 1
+        guard l.range(of: Data("\"type\":\"user\"".utf8)) != nil,
+              let o = try? JSONSerialization.jsonObject(with: l) as? [String: Any],
+              o["isSidechain"] as? Bool != true, o["isMeta"] as? Bool != true,
+              let msg = o["message"] as? [String: Any] else { continue }
+        var text = msg["content"] as? String ?? ""
+        if let blocks = msg["content"] as? [[String: Any]] {
+            text = blocks.filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined(separator: "\n")
+        }
+        let t = promptText(text)
+        if !t.isEmpty { return oneLine(t, 80) }
+    }
+    return ""
+}
+
 func oneLine(_ s: String, _ max: Int = 110) -> String {
     let flat = s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\t", with: " ")
         .trimmingCharacters(in: .whitespaces)
@@ -292,7 +340,11 @@ final class Monitor {
             if control.inflight == 0, let id = control.sessionId, sessions[id]?.phase == .waiting { return .waiting }
             return .control
         }
-        return sessions.values.filter { $0.phase != .ended }.map(\.phase).max { $0.priority < $1.priority } ?? .idle
+        // Chats with no activity for 30 min (e.g. an interrupted turn stuck on "thinking") don't decide the status; one waiting on you still does.
+        let recent = sessions.values.filter { s in
+            s.phase != .ended && (s.phase == .waiting || Date().timeIntervalSince(max(s.lastEvent, s.narrationAt ?? .distantPast)) < 1800)
+        }
+        return recent.map(\.phase).max { $0.priority < $1.priority } ?? .idle
     }
 
     // MARK: ingest
@@ -310,6 +362,8 @@ final class Monitor {
             // Start at the end: only narration from now on, not the whole history.
             s.tailOffset = (try? FileManager.default.attributesOfItem(atPath: tp)[.size] as? UInt64) ?? 0
             s.tailBuffer = Data()
+            let t = transcriptTitle(tp)
+            if !t.isEmpty { s.chatTitle = t }
         }
         s.lastEvent = Date()
         if s.phase == .ended && ev != "SessionEnd" { s.endedAt = nil; s.setPhase(.idle) }
@@ -331,8 +385,10 @@ final class Monitor {
         case "UserPromptSubmit":
             if control.sessionId == sid { endControl() }
             s.inflight.removeAll()
-            s.lastPrompt = oneLine(j["prompt"] as? String ?? "", 400)
+            let said = promptText(j["prompt"] as? String ?? "")
+            s.lastPrompt = oneLine(said.isEmpty ? (j["prompt"] as? String ?? "") : said, 400)
             s.lastPromptAt = Date()
+            if s.chatTitle.isEmpty && !said.isEmpty { s.chatTitle = oneLine(said, 80) }
             s.lastNarration = ""
             s.lastMessage = ""
             s.waitReason = ""
@@ -704,6 +760,12 @@ final class Monitor {
             while let nl = s.tailBuffer.firstIndex(of: 0x0A) {
                 let line = s.tailBuffer.subdata(in: s.tailBuffer.startIndex..<nl)
                 s.tailBuffer.removeSubrange(s.tailBuffer.startIndex...nl)
+                // The chat was renamed: pick up the new title.
+                if line.range(of: Data("\"customTitle\":\"".utf8)) != nil,
+                   let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                   let t = d["customTitle"] as? String, !t.trimmingCharacters(in: .whitespaces).isEmpty {
+                    s.chatTitle = oneLine(t, 80); dirty = true; continue
+                }
                 guard line.count < 4 << 20, line.range(of: Data("\"type\":\"assistant\"".utf8)) != nil,
                       let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                       d["isSidechain"] as? Bool != true,
@@ -748,7 +810,7 @@ final class Monitor {
         for s in sessions.values.sorted(by: { $0.started < $1.started }) {
             let top = s.topInflight
             sess.append([
-                "id": s.id, "name": s.name, "cwd": s.cwd, "phase": s.phase.rawValue, "title": s.phase.title,
+                "id": s.id, "name": s.name, "chatTitle": s.chatTitle, "cwd": s.cwd, "phase": s.phase.rawValue, "title": s.phase.title,
                 "phaseSince": ms(s.phaseSince), "started": ms(s.started), "lastEvent": ms(s.lastEvent),
                 "tool": top?.label ?? "", "detail": top?.detail ?? "", "kind": top?.kind.rawValue ?? "",
                 "inflight": s.inflight.count, "toolCount": s.toolCount, "errorCount": s.errorCount,

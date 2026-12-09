@@ -207,7 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         let s = monitor.settings
         menu.addItem(withTitle: "Status: \(monitor.globalPhase.title)", action: nil, keyEquivalent: "").isEnabled = false
         for sess in monitor.sessions.values.sorted(by: { $0.started < $1.started }) where sess.phase != .ended {
-            let i = menu.addItem(withTitle: "   \(sess.name) — \(sess.phase.title.lowercased())", action: nil, keyEquivalent: "")
+            let i = menu.addItem(withTitle: "   \(sess.chatTitle.isEmpty ? sess.name : sess.chatTitle) — \(sess.phase.title.lowercased())", action: nil, keyEquivalent: "")
             i.isEnabled = false
         }
         menu.addItem(.separator())
