@@ -13,8 +13,12 @@ Speech comes from **Kokoro**, an open-source voice model that runs on your Mac.
 The only requirement is the Swift toolchain (`xcode-select --install`). The voice also needs
 [uv](https://docs.astral.sh/uv/) or Python 3.10+; without them it falls back to the macOS voice.
 
+This repo is private, so sign in to GitHub on the new Mac first (one time). Install the
+[GitHub CLI](https://cli.github.com), then:
+
 ```bash
-git clone https://github.com/gutierrezmark-vibe/agent-hud.git ~/agent-hud
+gh auth login
+gh repo clone gutierrezmark-vibe/agent-hud ~/agent-hud
 cd ~/agent-hud
 scripts/install.sh --login
 ```
