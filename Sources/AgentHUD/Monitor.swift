@@ -349,7 +349,19 @@ final class Monitor {
 
     // MARK: ingest
 
+    /// Background one-shot runs that chat apps start on their own (e.g. Brio's memory extraction) work in the
+    /// system temp folder. They aren't the person's chats, so the HUD ignores them.
+    static func isBackground(_ cwd: String) -> Bool {
+        cwd.hasPrefix("/private/var/folders/") || cwd.hasPrefix("/var/folders/")
+            || (cwd as NSString).lastPathComponent.lowercased().contains("oneshot")
+    }
+
     func ingest(_ j: [String: Any], respond: @escaping (String) -> Void) {
+        if Self.isBackground(j["cwd"] as? String ?? "") {
+            if sessions.removeValue(forKey: j["session_id"] as? String ?? "") != nil { changed() }
+            respond("")
+            return
+        }
         eventCount += 1
         let ev = j["hook_event_name"] as? String ?? "?"
         let sid = j["session_id"] as? String ?? "unknown"
@@ -791,6 +803,7 @@ final class Monitor {
     private(set) var limitsAt: Date?
 
     func ingestUsage(_ j: [String: Any]) {
+        if Self.isBackground(j["cwd"] as? String ?? "") { return }
         let sid = j["session_id"] as? String ?? "unknown"
         let s = sessions[sid] ?? { let n = Session(id: sid); sessions[sid] = n; return n }()
         if s.cwd.isEmpty, let cwd = j["cwd"] as? String { s.cwd = cwd }
