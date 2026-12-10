@@ -142,6 +142,10 @@ final class Session {
     var tailBuffer = Data()
     var usage: [String: Any] = [:]     // context/model/cost from the agent-hud-usage mod
     var usageAt: Date?
+    /// Tokens in context after the latest reply (input + cache read + cache write + output), read from the transcript.
+    var tokens = 0
+    var tokensModel = ""
+    var tokensAt: Date?
     /// The chat's own title: a saved custom title, else the start of its first message (what the chat app's sidebar shows).
     var chatTitle = ""
 
@@ -251,6 +255,32 @@ func promptText(_ s: String) -> String {
     var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
     if t.hasPrefix("[Context from"), let r = t.range(of: "]\n\n") { t = String(t[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines) }
     return t.hasPrefix("<") ? "" : t
+}
+
+/// Context size after one assistant reply: everything the model read (input + cache read + cache write) plus what it wrote.
+func usageTokens(_ d: [String: Any]) -> (tokens: Int, model: String)? {
+    guard let m = d["message"] as? [String: Any], let u = m["usage"] as? [String: Any] else { return nil }
+    let model = m["model"] as? String ?? ""
+    if model == "<synthetic>" { return nil }
+    let n = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
+        .reduce(0) { $0 + ((u[$1] as? NSNumber)?.intValue ?? 0) }
+    return n > 0 ? (n, model) : nil
+}
+
+/// The latest main-chat reply's usage, read from the last few MB of a transcript.
+func transcriptLastUsage(_ path: String) -> (tokens: Int, model: String)? {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? fh.close() }
+    let size = (try? fh.seekToEnd()) ?? 0
+    let start = size > 4 << 20 ? size - (4 << 20) : 0
+    try? fh.seek(toOffset: start)
+    guard let data = try? fh.readToEnd() else { return nil }
+    for line in data.split(separator: 0x0A).reversed() where line.range(of: Data("\"usage\"".utf8)) != nil {
+        guard let d = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+              d["type"] as? String == "assistant", d["isSidechain"] as? Bool != true, let u = usageTokens(d) else { continue }
+        return u
+    }
+    return nil
 }
 
 /// Finds a chat's title in its transcript: the last saved custom title, else its first real user message.
@@ -376,6 +406,7 @@ final class Monitor {
             s.tailBuffer = Data()
             let t = transcriptTitle(tp)
             if !t.isEmpty { s.chatTitle = t }
+            if let u = transcriptLastUsage(tp) { s.tokens = u.tokens; s.tokensModel = u.model; s.tokensAt = Date() }
         }
         s.lastEvent = Date()
         if s.phase == .ended && ev != "SessionEnd" { s.endedAt = nil; s.setPhase(.idle) }
@@ -780,8 +811,9 @@ final class Monitor {
                 }
                 guard line.count < 4 << 20, line.range(of: Data("\"type\":\"assistant\"".utf8)) != nil,
                       let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                      d["isSidechain"] as? Bool != true,
-                      let blocks = (d["message"] as? [String: Any])?["content"] as? [[String: Any]] else { continue }
+                      d["isSidechain"] as? Bool != true else { continue }
+                if let u = usageTokens(d) { s.tokens = u.tokens; s.tokensModel = u.model; s.tokensAt = Date(); dirty = true }
+                guard let blocks = (d["message"] as? [String: Any])?["content"] as? [[String: Any]] else { continue }
                 for b in blocks where b["type"] as? String == "text" {
                     let text = clean(b["text"] as? String ?? "")
                     guard !text.isEmpty else { continue }
@@ -837,6 +869,9 @@ final class Monitor {
                      "tools": a.toolCount, "last": a.lastTool, "lastDetail": a.lastDetail]
                 },
             ])
+            sess[sess.count - 1]["tokens"] = s.tokens
+            sess[sess.count - 1]["tokensModel"] = s.tokensModel
+            sess[sess.count - 1]["tokensAt"] = s.tokensAt.map(ms) ?? 0
         }
         var gate: Any = NSNull()
         if let g = gates.first {

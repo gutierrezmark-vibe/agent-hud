@@ -37,7 +37,7 @@ Keep the clone where it is: the usage mod loads from it.
 | NEEDS YOU | Permission prompt, question, approval dialog |
 | DONE / ERROR | Turn finished / failed |
 
-- **Sessions:** current tool, your last prompt, Claude's last reply, subagents, context bar (tokens vs. auto-compact point), model and effort, cost, and prompt-cache warm/cold.
+- **Sessions:** current tool, your last prompt, Claude's last reply, subagents, context in use on each chat ("128K / 400K · 32%" with a bar, like the Claude app's Context panel; tokens come from the chat's transcript, the window from the usage mod), a token total in the top bar, model and effort, cost, and prompt-cache warm/cold.
 - **Live telemetry:** one panel per session and per running subagent.
 - **Top bar:** the status, session/subagent/event counts, and 5-hour and weekly limit gauges.
 - **Reactor:** size, glow and motion sliders, plus an off switch.

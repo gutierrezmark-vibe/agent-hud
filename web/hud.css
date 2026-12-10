@@ -69,16 +69,30 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
   clip-path: polygon(10px 0, 100% 0, calc(100% - 10px) 100%, 0 100%); padding-top: 8px; }
 .chip b { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); animation: pulse 1.2s infinite; margin-top: -3px; }
 .top-right { display: flex; justify-content: flex-end; align-items: center; gap: 18px; }
-.link { display: flex; align-items: center; gap: 7px; font: 10px var(--mono); letter-spacing: 2px; color: var(--dim); }
-.link b { width: 7px; height: 7px; border-radius: 50%; background: var(--red); box-shadow: 0 0 6px var(--red); }
-.link.on b { background: var(--green); box-shadow: 0 0 6px var(--green); }
+.link { display: flex; align-items: center; gap: 7px; font: 700 11px var(--mono); letter-spacing: 2px; color: #ff6b6b; }
+.link.on { color: #7dffb4; text-shadow: 0 0 8px rgba(61,255,143,.55); }
+.link b { width: 8px; height: 8px; border-radius: 50%; background: var(--red); box-shadow: 0 0 6px var(--red); }
+.link.on b { background: #3dff8f; box-shadow: 0 0 8px #3dff8f; }
 .limits { display: flex; gap: 8px; }
-.lim { display: flex; align-items: center; gap: 7px; padding: 3px 10px 3px 5px; border: 1px solid var(--line); background: rgba(77,232,255,.05); }
-.lim svg { width: 30px; height: 30px; transform: rotate(-90deg); }
-.lim circle { fill: none; stroke-width: 4; }
-.lim .bg { stroke: rgba(255,255,255,.08); }
-.lim b { display: block; font: 700 18px/1 var(--cond); color: #fff; padding-top: 2px; }
-.lim span { display: block; font: 9px var(--mono); letter-spacing: 1px; color: var(--dim); }
+/* Plan-limit gauges and the token total: bright, level-coloured (green → yellow → amber → red), readable over the dark bar. */
+.lim { --lc: #7fe9ff; display: flex; align-items: center; gap: 8px; padding: 3px 11px 3px 5px;
+  border: 1px solid color-mix(in srgb, var(--lc) 60%, transparent); background: color-mix(in srgb, var(--lc) 12%, rgba(2,10,16,.85)); }
+.lim svg { width: 36px; height: 36px; transform: rotate(-90deg); }
+.lim circle { fill: none; stroke-width: 5; stroke-linecap: round; }
+.lim .bg { stroke: rgba(255,255,255,.2); }
+.lim b { display: block; font: 700 22px/1 var(--cond); color: #fff; padding-top: 2px; text-shadow: 0 0 10px currentColor; }
+.lim span { display: block; font: 700 10.5px var(--mono); letter-spacing: 1px; color: #f2fcff; margin-top: 1px; }
+.lim em { font-style: normal; font-weight: 500; color: #bdf3ff; }
+.lim.tok { --lc: #7fe9ff; padding-left: 11px; }
+.lim.tok b { color: #9ff3ff; }
+/* Per-chat context, under each lane heading: "128K / 400K · 32%" with a bar. */
+.lane .lh3:empty { display: none; }
+.cx { margin-top: 6px; display: grid; grid-template-columns: auto auto 1fr; align-items: center; gap: 8px; }
+.cx-l { font: 700 9.5px var(--mono); letter-spacing: 1.5px; color: #cfeff8; }
+.cx b { font: 700 13px var(--mono); letter-spacing: .5px; white-space: nowrap; }
+.cx-bar { height: 6px; background: rgba(255,255,255,.14); min-width: 40px; }
+.cx-bar i { display: block; height: 100%; }
+.cx-s { font-weight: 700; }
 .ctx { margin-top: 8px; }
 .ctx-h { display: flex; justify-content: space-between; font: 10.5px var(--mono); color: var(--dim); }
 .ctx-h b { color: #fff; font: 700 14px var(--cond); letter-spacing: 1px; }
@@ -88,8 +102,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .ctx-m { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 4px 10px; font: 9.5px var(--mono); color: var(--dim); letter-spacing: .5px; }
 .ctx-m b { color: var(--text); font-weight: 500; }
 .ctx-m .cold { color: var(--amber); }
-.lane .ctxp { font: 9.5px var(--mono); padding: 2px 5px; border: 1px solid var(--line); }
-.clock { font: 500 22px/1 var(--cond); letter-spacing: 3px; color: var(--cyan); padding-top: 4px; }
+.clock { font: 600 26px/1 var(--cond); letter-spacing: 3px; color: #fff; padding-top: 4px; text-shadow: 0 0 10px var(--cyan), 0 0 22px rgba(77,232,255,.6); }
 
 /* ---------- panels ---------- */
 .panel { position: fixed; z-index: 10; background: var(--panel); border: 1px solid var(--line);

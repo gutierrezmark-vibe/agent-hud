@@ -346,6 +346,14 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-overlay"), i + 1 < Com
     exit(0)
 }
 
+if let i = CommandLine.arguments.firstIndex(of: "--render-hud"), i + 1 < CommandLine.arguments.count {
+    let a = CommandLine.arguments
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    MainActor.assumeIsolated { HUDSnapshot.run(a[i + 1], url: i + 2 < a.count ? a[i + 2] : "http://127.0.0.1:\(PORT)/") }
+    app.run()
+}
+
 /// Transparent strip that drags the window (double-click zooms, like a title bar).
 final class DragStrip: NSView {
     override func mouseDown(with event: NSEvent) {

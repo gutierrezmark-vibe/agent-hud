@@ -324,9 +324,26 @@ const laneShown = (s) => pinned.has(s.id) || !isHidden(s);
 const ago = (ms) => ms < 60000 ? `${Math.floor(ms / 1000)}s ago` : ms < 3600000 ? `${Math.floor(ms / 60000)}m ago` : `${Math.floor(ms / 3600000)}h ${Math.floor((ms % 3600000) / 60000)}m ago`;
 /** The chat's own name (saved title or first message); the folder name if the app has not seen it yet. */
 const chatName = (s) => s.chatTitle || s.name;
-const ctxPct = (s) => {
-  const c = s.usage?.context; if (!c) return null;
-  return Math.round((c.tokens / (c.autocompactAt && c.autocompactAt < c.window ? c.autocompactAt : c.window)) * 100);
+/** Context in use, like the Claude app's Context panel: tokens used of the usable window (the auto-compact point when it is
+ *  below the model's window). Tokens come from whichever reading is newest, the usage mod or the transcript's last reply;
+ *  the window only from the mod (it is not guessed). */
+const ctxInfo = (s) => {
+  const c = s.usage?.context;
+  const fromMod = c && c.tokens > 0 ? c.tokens : 0;
+  const used = s.tokens > 0 && (!fromMod || (s.tokensAt || 0) > (s.usageAt || 0)) ? s.tokens : fromMod;
+  if (!used) return null;
+  const limit = c ? (c.autocompactAt && (!c.window || c.autocompactAt < c.window) ? c.autocompactAt : c.window) || 0 : 0;
+  return { used, limit, pct: limit ? Math.round((used / limit) * 100) : null };
+};
+const fmtTok = (n) => n >= 999500 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(/\.0$/, '') + 'M' : n >= 1000 ? Math.round(n / 1000) + 'K' : String(n);
+/** "128K / 400K · 32%" (or "128K tokens" when the window is unknown). */
+const ctxText = (x) => x.limit ? `${fmtTok(x.used)} / ${fmtTok(x.limit)} · ${x.pct}%` : `${fmtTok(x.used)} tokens`;
+/** One lane's context row: label, numbers and a bar. */
+const ctxRow = (s) => {
+  const x = ctxInfo(s); if (!x) return '';
+  const col = x.pct != null ? pctColor(x.pct) : '#7fe9ff';
+  const bar = x.pct != null ? `<div class="cx-bar"><i style="width:${Math.min(100, x.pct)}%;background:${col};box-shadow:0 0 8px ${col}"></i></div>` : '';
+  return `<div class="cx"><span class="cx-l">CONTEXT</span><b style="color:${col}">${ctxText(x)}</b>${bar}</div>`;
 };
 /** What the session is doing right now, in plain words. */
 const doingNow = (s) => s.phase === 'waiting' ? '⚑ ' + (s.waitReason || 'Waiting for your response')
@@ -364,8 +381,8 @@ function renderSessions() {
     const live = isLive(s);
     const line = live ? `${doingNow(s)} · ${dur(now() - s.phaseSince)}` : isStale(s) ? `Idle · last activity ${ago(idleFor(s))}`
       : s.phase === 'done' ? `✓ Done ${ago(now() - s.phaseSince)}` : P.label;
-    const cp = ctxPct(s);
-    const sub = [esc(s.name), cp != null ? `<span style="color:${pctColor(cp)}">CTX ${cp}%</span>` : '',
+    const cx = ctxInfo(s);
+    const sub = [esc(s.name), cx ? `<span class="cx-s" style="color:${cx.pct != null ? pctColor(cx.pct) : '#7fe9ff'}">${ctxText(cx)}</span>` : '',
       s.usage?.costUsd != null ? '$' + Number(s.usage.costUsd).toFixed(2) : '', `${s.toolCount} tools`].filter(Boolean).join(' · ');
     const agents = (s.agents || []).filter((a) => !a.ended).slice(-3).map((a) =>
       `<div class="agent"><i></i><span class="t">${esc(a.type)}</span><span class="d">${esc(a.desc)}</span></div>`).join('');
@@ -388,15 +405,22 @@ function renderSessions() {
   } else m?.remove();
 }
 
-const pctColor = (p) => p >= 90 ? '#ff3b30' : p >= 75 ? '#ffb02e' : p >= 50 ? '#ffd166' : '#4de8ff';
+/** Level colour: green while there is room, then yellow, amber and red as it fills. */
+const pctColor = (p) => p >= 90 ? '#ff3b3b' : p >= 75 ? '#ff9a1f' : p >= 50 ? '#ffe03a' : '#3dff8f';
 const clockTime = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); };
 
 function renderLimits() {
   const L = snap?.limits ?? [];
   const name = { five_hour: '5-HOUR', seven_day: 'WEEK', seven_day_opus: 'WEEK · OPUS', seven_day_sonnet: 'WEEK · SONNET' };
-  setHTML($('limits'), L.map((l) => {
+  // Total context in use across the chats on screen (each chat's latest reading).
+  const shown = (snap?.sessions ?? []).filter((s) => !isHidden(s) || pinned.has(s.id));
+  const xs = shown.map(ctxInfo).filter(Boolean);
+  const tot = xs.reduce((a, x) => a + x.used, 0);
+  const tok = xs.length ? `<div class="lim tok" title="Tokens in context, summed over the ${xs.length} chat${xs.length > 1 ? 's' : ''} on screen">
+      <div><b>${fmtTok(tot)}</b><span>TOKENS<em> · ${xs.length} chat${xs.length > 1 ? 's' : ''}</em></span></div></div>` : '';
+  setHTML($('limits'), tok + L.map((l) => {
     const p = Math.round(l.percentUsed), col = pctColor(p), C = 2 * Math.PI * 12;
-    return `<div class="lim" title="${esc(l.kind)}${l.resetsAt ? ' · resets ' + clockTime(l.resetsAt) : ''}"><svg viewBox="0 0 30 30"><circle class="bg" cx="15" cy="15" r="12"/><circle cx="15" cy="15" r="12" stroke="${col}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - p / 100)}" style="filter:drop-shadow(0 0 3px ${col})"/></svg>
+    return `<div class="lim" style="--lc:${col}" title="${esc(l.kind)}${l.resetsAt ? ' · resets ' + clockTime(l.resetsAt) : ''}"><svg viewBox="0 0 30 30"><circle class="bg" cx="15" cy="15" r="12"/><circle cx="15" cy="15" r="12" stroke="${col}" stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - p / 100)}" style="filter:drop-shadow(0 0 4px ${col})"/></svg>
       <div><b style="color:${col}">${p}%</b><span>${name[l.kind] ?? esc(l.kind.replace(/_/g, ' ').toUpperCase())}<em class="rs">${l.resetsAt ? ' · resets ' + clockTime(l.resetsAt) : ''}</em></span></div></div>`;
   }).join(''));
 }
@@ -435,9 +459,8 @@ function laneHead(L) {
   }
   const st = L.live ? `${doingNow(s)} · ${dur(now() - s.phaseSince)}` : isStale(s) ? `Idle · last activity ${ago(idleFor(s))}`
     : s.phase === 'done' ? `✓ Finished ${dur(now() - s.phaseSince)} ago` : P.label;
-  const cp = ctxPct(s);
-  return [`<i class="dot"></i><div class="ln" title="${esc(s.cwd)}">${esc(chatName(s))}</div>${cp != null ? `<div class="ctxp" style="color:${pctColor(cp)}" title="context used">CTX ${cp}%</div>` : ''}<div class="lp">${esc(s.title)}</div>`,
-    `<span class="st">${esc(st)}</span><span class="in">${esc(s.name)} · ${s.toolCount} tools · ${rate}/m</span>`];
+  return [`<i class="dot"></i><div class="ln" title="${esc(s.cwd)}">${esc(chatName(s))}</div><div class="lp">${esc(s.title)}</div>`,
+    `<span class="st">${esc(st)}</span><span class="in">${esc(s.name)} · ${s.toolCount} tools · ${rate}/m</span>`, ctxRow(s)];
 }
 
 /** The newest line of a live panel is "now"; every other line is earlier. */
@@ -465,7 +488,7 @@ function renderLanes() {
       el = document.createElement('section');
       el.className = 'panel lane' + (L.a ? ' lane-agent' : '');
       el.dataset.key = L.key;
-      el.innerHTML = '<div class="lh"><div class="lh1"></div><div class="lh2"></div></div><div class="feed"></div>';
+      el.innerHTML = '<div class="lh"><div class="lh1"></div><div class="lh2"></div><div class="lh3"></div></div><div class="feed"></div>';
       const items = laneFeeds.get(L.key) || [];
       el.querySelector('.feed').innerHTML = items.length ? items.slice(-80).reverse().map(feedRow).join('') : '<div class="lane-empty">No events yet on this line of work.</div>';
     }
@@ -475,9 +498,10 @@ function renderLanes() {
     if (el.style.getPropertyValue('--c') !== c) el.style.setProperty('--c', c);
     el.classList.toggle('live', L.live);
     el.classList.toggle('hot', !L.a && ['arming', 'control'].includes(L.s.phase));   // only screen takeover flashes
-    const [h1, h2] = laneHead(L);
+    const [h1, h2, h3 = ''] = laneHead(L);
     setHTML(el.querySelector('.lh1'), h1);
     setHTML(el.querySelector('.lh2'), h2);
+    setHTML(el.querySelector('.lh3'), h3);
     markNow(el);
   });
   if (!lanes.length) {
