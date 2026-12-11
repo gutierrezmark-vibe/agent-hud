@@ -170,17 +170,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         var toasts: [Toast] = []
         for s in monitor.sessions.values.sorted(by: { $0.started < $1.started }) {
             let prev = prevPhases[s.id]
-            if prev != s.phase {
-                if s.phase == .done && prev != nil && prev != .idle { toastExpiry[s.id] = Date().addingTimeInterval(6) }
-                if s.phase == .error { toastExpiry[s.id] = Date().addingTimeInterval(10) }
-                prevPhases[s.id] = s.phase
+            let ph = s.effectivePhase
+            if prev != ph {
+                if ph == .done && prev != nil && prev != .idle { toastExpiry[s.id] = Date().addingTimeInterval(6) }
+                if ph == .error { toastExpiry[s.id] = Date().addingTimeInterval(10) }
+                prevPhases[s.id] = ph
             }
             if s.phase == .waiting {
                 toasts.append(Toast(id: s.id, kind: "waiting", title: "CLAUDE NEEDS YOU · \(s.name.uppercased())",
                                     body: s.waitReason.isEmpty ? "Waiting for your response" : s.waitReason, expires: nil))
-            } else if (s.phase == .done || s.phase == .error), let e = toastExpiry[s.id], e > Date() {
-                toasts.append(Toast(id: s.id, kind: s.phase == .done ? "done" : "error",
-                                    title: s.phase == .done ? "TASK COMPLETE · \(s.name.uppercased())" : "TURN FAILED · \(s.name.uppercased())",
+            } else if (ph == .done || ph == .error), let e = toastExpiry[s.id], e > Date() {
+                toasts.append(Toast(id: s.id, kind: ph == .done ? "done" : "error",
+                                    title: ph == .done ? "TASK COMPLETE · \(s.name.uppercased())" : "TURN FAILED · \(s.name.uppercased())",
                                     body: s.lastMessage.isEmpty ? "Ready for your next message" : s.lastMessage, expires: e))
             }
         }
@@ -205,9 +206,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let s = monitor.settings
-        menu.addItem(withTitle: "Status: \(monitor.globalPhase.title)", action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(withTitle: "Status: \(monitor.globalTitle)", action: nil, keyEquivalent: "").isEnabled = false
         for sess in monitor.sessions.values.sorted(by: { $0.started < $1.started }) where sess.phase != .ended {
-            let i = menu.addItem(withTitle: "   \(sess.chatTitle.isEmpty ? sess.name : sess.chatTitle) — \(sess.phase.title.lowercased())", action: nil, keyEquivalent: "")
+            let p = sess.effectivePhase
+            let state = p == .agents ? "reply done, still running \(sess.waitingOn)"
+                : sess.waitingOn.isEmpty ? p.title.lowercased() : "\(p.title.lowercased()) · \(sess.waitingOn) running"
+            let app = sess.app.isEmpty ? "" : " (\(sess.app))"
+            let i = menu.addItem(withTitle: "   \(sess.chatTitle.isEmpty ? sess.name : sess.chatTitle)\(app) — \(state)", action: nil, keyEquivalent: "")
             i.isEnabled = false
         }
         menu.addItem(.separator())
@@ -268,15 +273,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         case .waiting: color = .systemPink
         case .operating, .browsing: color = .systemPurple
         case .working, .observing: color = .systemYellow
+        case .agents: color = .systemPurple
         case .thinking, .compacting: color = .systemCyan
         case .done: color = .systemGreen
         case .error: color = .systemRed
         case .idle, .ended: color = .secondaryLabelColor
         }
-        let active = monitor.sessions.values.filter { $0.phase != .ended && $0.phase != .idle && $0.phase != .done }.count
+        let active = monitor.sessions.values.filter { ![.ended, .idle, .done].contains($0.effectivePhase) }.count
         let t = NSMutableAttributedString(string: "◆ ", attributes: [.foregroundColor: color, .font: NSFont.systemFont(ofSize: 13, weight: .black)])
         var label = p.title
         if p == .arming, let g = monitor.activeGate { label = "TAKING SCREEN \(Int(g.remaining.rounded(.up)))" }
+        if p == .agents { label = monitor.globalTitle }
         if active > 1 { label += " ×\(active)" }
         t.append(NSAttributedString(string: label, attributes: [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .bold),
                                                                 .foregroundColor: (p == .control || p == .arming) ? color : NSColor.labelColor]))
@@ -352,6 +359,12 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-hud"), i + 1 < Command
     app.setActivationPolicy(.prohibited)
     MainActor.assumeIsolated { HUDSnapshot.run(a[i + 1], url: i + 2 < a.count ? a[i + 2] : "http://127.0.0.1:\(PORT)/") }
     app.run()
+}
+
+if let i = CommandLine.arguments.firstIndex(of: "--selftest") {
+    let a = CommandLine.arguments
+    let code = MainActor.assumeIsolated { SelfTest.run(dir: i + 1 < a.count ? a[i + 1] : FileManager.default.currentDirectoryPath) }
+    exit(code)
 }
 
 /// Transparent strip that drags the window (double-click zooms, like a title bar).

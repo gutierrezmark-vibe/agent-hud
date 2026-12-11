@@ -5,7 +5,8 @@ import Foundation
 // MARK: - Model
 
 enum Phase: String {
-    case idle, thinking, working, observing, browsing, operating, arming, control, waiting, compacting, done, error, ended
+    /// `agents`: the chat's own reply has finished, but subagents or background commands it started are still running.
+    case idle, thinking, working, observing, browsing, operating, arming, control, waiting, compacting, agents, done, error, ended
 
     var priority: Int {
         switch self {
@@ -15,7 +16,7 @@ enum Phase: String {
         case .operating: return 9
         case .browsing: return 8
         case .working, .observing: return 7
-        case .compacting: return 6
+        case .compacting, .agents: return 6
         case .thinking: return 5
         case .error: return 4
         case .done: return 3
@@ -36,6 +37,7 @@ enum Phase: String {
         case .control: return "IN CONTROL"
         case .waiting: return "NEEDS YOU"
         case .compacting: return "COMPACTING"
+        case .agents: return "RUNNING"
         case .done: return "DONE"
         case .error: return "ERROR"
         case .ended: return "OFFLINE"
@@ -91,6 +93,54 @@ enum ToolKind: String {
     }
 
     var weight: Int { phase.priority }
+
+    /// Like classify(_:), but also looks inside shell commands: Brio has no computer-use tools, it drives the screen with
+    /// scripts (safari-control, screencapture, osascript). Returns the kind and a short note on what the command does.
+    static func classify(_ name: String, input: [String: Any]) -> (kind: ToolKind, note: String) {
+        let k = classify(name)
+        guard k == .shell, name == "Bash" || name == "PowerShell", let cmd = input["command"] as? String,
+              let hit = screenCommand(cmd) else { return (k, "") }
+        return hit
+    }
+
+    /// Steps of safari-control (~/.claude/screen-tools) that move the mouse, type, or bring Safari to the front.
+    static let safariTouch: Set<String> = ["click", "doubleclick", "rightclick", "drag", "scroll", "type", "key", "activate"]
+    /// Steps that act inside Safari without the mouse (accessibility press, JavaScript in a tab).
+    static let safariApp: Set<String> = ["js", "press"]
+
+    static func screenCommand(_ c: String) -> (kind: ToolKind, note: String)? {
+        func has(_ re: String) -> Bool { c.range(of: re, options: .regularExpression) != nil }
+        if c.contains("safari-control") {
+            guard let steps = safariSteps(c) else { return (.takeover, "Safari control") }
+            let kind: ToolKind = steps.contains(where: safariTouch.contains) ? .takeover : steps.contains(where: safariApp.contains) ? .appControl : .observe
+            var seen: [String] = []
+            for st in steps where !seen.contains(st) { seen.append(st) }
+            return (kind, "Safari: " + seen.prefix(6).joined(separator: ", "))
+        }
+        if has(#"(^|[\s;&|/(])cliclick(\s|$)"#) { return (.takeover, "cliclick: mouse/keys") }
+        if c.contains("osascript") {
+            if c.contains("System Events"), has(#"keystroke|key code|click|key down"#) { return (.takeover, "AppleScript: keys/clicks") }
+            if c.contains("tell application") { return (.appControl, "AppleScript") }
+        }
+        if has(#"(^|[\s;&|/(])screencapture(\s|$)"#) { return (.observe, "Screenshot") }
+        return nil
+    }
+
+    /// The steps safari-control is about to run, from the action.json next to it (nil when it can't be read).
+    static func safariSteps(_ command: String) -> [String]? {
+        var dir = NSHomeDirectory() + "/.claude/screen-tools"
+        // The tool's path: quoted ("…/safari-control" or '…/safari-control', may contain spaces) or plain.
+        let quoted = command.range(of: #"["'][^"']*safari-control(?=["'])"#, options: .regularExpression)
+        if let r = quoted ?? command.range(of: #"[^\s'"]*safari-control"#, options: .regularExpression) {
+            var p = String(command[r]).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            if p.hasPrefix("~") { p = NSHomeDirectory() + p.dropFirst() }
+            if p.hasPrefix("/") { dir = (p as NSString).deletingLastPathComponent }
+        }
+        guard let d = FileManager.default.contents(atPath: dir + "/action.json"),
+              let j = try? JSONSerialization.jsonObject(with: d) else { return nil }
+        let list = (j as? [[String: Any]]) ?? ((j as? [String: Any]).map { [$0] } ?? [])
+        return list.map { $0["do"] as? String ?? "status" }
+    }
 }
 
 struct Inflight {
@@ -104,12 +154,59 @@ final class AgentInfo {
     let id: String
     var type: String
     var desc: String
-    let started = Date()
+    var started = Date()
     var ended: Date?
+    /// Why it stopped counting as running: "" = finished normally; "stopped", "killed", "failed" (from the chat's own
+    /// task notice), "chat restarted", "chat closed", or "lost" (no sign of life for a long time).
+    var endReason = ""
+    /// Last hook event from this agent, and its tools still in flight (tool_use_id -> start).
+    var lastEvent = Date()
+    var inflight: [String: Date] = [:]
+    /// Started with run_in_background: the Agent tool returns at once while the agent keeps working.
+    var background = false
+    /// The agent's own transcript (written as it works); its modification time is a sign of life.
+    var transcriptPath = ""
     var toolCount = 0
     var lastTool = ""
     var lastDetail = ""
     init(id: String, type: String, desc: String) { self.id = id; self.type = type; self.desc = desc }
+
+    /// Marks it finished. Returns false if it already was.
+    @discardableResult func finish(_ reason: String = "", at: Date = Date()) -> Bool {
+        guard ended == nil else { return false }
+        ended = at; endReason = reason; inflight.removeAll()
+        return true
+    }
+    /// Running again (resumed with SendMessage, or it kept working after we gave up on it).
+    func revive() {
+        if ended != nil { started = Date() }
+        ended = nil; endReason = ""; lastEvent = Date()
+    }
+}
+
+/// A command started with run_in_background (Bash). It ends with a task notice in the chat's transcript.
+final class BgTask {
+    let id: String
+    let label: String
+    let started = Date()
+    /// Seconds after which we stop counting it even without a notice.
+    let limit: Double
+    var ended: Date?
+    var endReason = ""
+    init(id: String, label: String, limit: Double) { self.id = id; self.label = label; self.limit = limit }
+    @discardableResult func finish(_ reason: String = "", at: Date = Date()) -> Bool {
+        guard ended == nil else { return false }
+        ended = at; endReason = reason
+        return true
+    }
+}
+
+/// "2 agents", "1 agent + 1 command", "3 commands".
+func waitingText(agents: Int, tasks: Int) -> String {
+    var parts: [String] = []
+    if agents > 0 { parts.append("\(agents) agent\(agents == 1 ? "" : "s")") }
+    if tasks > 0 { parts.append("\(tasks) command\(tasks == 1 ? "" : "s")") }
+    return parts.joined(separator: " + ")
 }
 
 final class Session {
@@ -148,20 +245,63 @@ final class Session {
     var tokensAt: Date?
     /// The chat's own title: a saved custom title, else the start of its first message (what the chat app's sidebar shows).
     var chatTitle = ""
+    /// Background commands this chat started (Bash run_in_background).
+    var tasks: [String: BgTask] = [:]
+    var taskOrder: [String] = []
+    /// Which app runs the chat: "Brio", "Claude Code", "Enchanté" … (from the transcript's entrypoint, or the source).
+    var app = ""
+    /// Shown instead of the folder name (Enchanté chats all run in the home folder).
+    var label = ""
+    /// The status as shown, tracked so the timeline records "waiting on agents" too.
+    private(set) var shownPhase: Phase = .idle
 
     init(id: String) { self.id = id; history.append((Date(), .idle)) }
 
     var name: String {
+        if !label.isEmpty { return label }
         let base = (cwd as NSString).lastPathComponent
         return base.isEmpty ? String(id.prefix(8)) : base
+    }
+
+    var runningAgents: [AgentInfo] { agentOrder.compactMap { agents[$0] }.filter { $0.ended == nil } }
+    var runningTasks: [BgTask] { taskOrder.compactMap { tasks[$0] }.filter { $0.ended == nil } }
+    /// "2 agents + 1 command" still running for this chat ("" when nothing is).
+    var waitingOn: String { waitingText(agents: runningAgents.count, tasks: runningTasks.count) }
+
+    /// The true status: a finished reply whose subagents or background commands are still going is not done.
+    var effectivePhase: Phase {
+        if [.done, .idle, .error].contains(phase), !runningAgents.isEmpty || !runningTasks.isEmpty { return .agents }
+        return phase
     }
 
     func setPhase(_ p: Phase) {
         guard p != phase else { return }
         phase = p
         phaseSince = Date()
-        history.append((phaseSince, p))
+        syncShown()
+    }
+
+    /// Records a change of the shown status in the history (for the activity timeline).
+    func syncShown() {
+        let e = effectivePhase
+        guard e != shownPhase else { return }
+        shownPhase = e
+        history.append((Date(), e))
         if history.count > 400 { history.removeFirst(history.count - 400) }
+    }
+
+    /// The chat process went away (or restarted): nothing it started can still be running.
+    @discardableResult func endAll(_ reason: String) -> Int {
+        var n = 0
+        for a in runningAgents where a.finish(reason) { n += 1 }
+        for t in runningTasks where t.finish(reason) { n += 1 }
+        return n
+    }
+
+    /// Where Claude Code keeps a subagent's own transcript: <chat transcript without .jsonl>/subagents/agent-<id>.jsonl
+    func subagentTranscript(_ agentId: String) -> String {
+        guard transcriptPath.hasSuffix(".jsonl") else { return "" }
+        return String(transcriptPath.dropLast(6)) + "/subagents/agent-\(agentId).jsonl"
     }
 
     /// Most significant tool in flight decides what we show.
@@ -321,6 +461,27 @@ func transcriptTitle(_ path: String) -> String {
     return ""
 }
 
+/// Which app a Claude Code transcript came from, from its "entrypoint" field (first few hundred KB).
+func transcriptApp(_ path: String) -> String {
+    guard let fh = FileHandle(forReadingAtPath: path) else { return "" }
+    defer { try? fh.close() }
+    guard let data = try? fh.read(upToCount: 512 << 10), let s = String(data: data, encoding: .utf8) ?? String(data: data.prefix(256 << 10), encoding: .ascii),
+          let r = s.range(of: #""entrypoint":"([^"]+)""#, options: .regularExpression) else { return "" }
+    let v = s[r].replacingOccurrences(of: #""entrypoint":""#, with: "", options: .regularExpression).replacingOccurrences(of: "\"", with: "")
+    return appName(entrypoint: v)
+}
+
+/// "cli" is the Claude Code terminal app; "sdk-ts" is an app built on the Claude Code SDK (on this Mac, Brio).
+func appName(entrypoint v: String) -> String {
+    switch v {
+    case "cli": return "Claude Code"
+    case "sdk-ts": return "Brio"
+    case "sdk-py", "sdk-cli": return "SDK app"
+    case "claude-desktop", "claude-vscode": return "Claude app"
+    default: return v
+    }
+}
+
 func oneLine(_ s: String, _ max: Int = 110) -> String {
     let flat = s.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\t", with: " ")
         .trimmingCharacters(in: .whitespaces)
@@ -338,7 +499,7 @@ func secondsSinceUserInput() -> Double {
 
 final class Monitor {
     var settings = Settings()
-    private(set) var sessions: [String: Session] = [:]
+    var sessions: [String: Session] = [:]
     private(set) var feed: [FeedItem] = []
     private(set) var gates: [Gate] = []
     private(set) var control = ControlState()
@@ -346,21 +507,35 @@ final class Monitor {
     private var changePending = false
     private var timer: Timer?
     private var lastTick = Date()
+    private var lastLiveness = Date()
+    /// No sounds (self-test).
+    var muted = false
     var eventCount = 0
 
     var onChange: (() -> Void)?
     var onFeed: ((FeedItem) -> Void)?
     /// (text, category, priority) for the voice.
     var onSpeak: ((String, String, Voice.Priority) -> Void)?
-    private func speak(_ t: String, _ cat: String, _ p: Voice.Priority = .normal) { onSpeak?(t, cat, p) }
+    private func speak(_ t: String, _ cat: String, _ p: Voice.Priority = .normal) { if replay == nil { onSpeak?(t, cat, p) } }
 
     private var tailTimer: Timer?
 
     init() {
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(timer!, forMode: .common)
-        tailTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in self?.tailTranscripts() }
+        tailTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.tailTranscripts()
+            self.tailRounds += 1
+            if self.tailRounds % 2 == 0 { self.scanEnchante() }
+        }
     }
+
+    // Enchanté (no hooks): its transcripts are read directly, see Enchante.swift.
+    var enchanteDir = Monitor.enchanteDefaultDir
+    var enchanteChats: [String: EnchanteChat] = [:]
+    var enchanteRunning: () -> Bool = { NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == Monitor.enchanteBundleId } }
+    private var tailRounds = 0
 
     var activeGate: Gate? { gates.first }
 
@@ -370,11 +545,26 @@ final class Monitor {
             if control.inflight == 0, let id = control.sessionId, sessions[id]?.phase == .waiting { return .waiting }
             return .control
         }
-        // Chats with no activity for 30 min (e.g. an interrupted turn stuck on "thinking") don't decide the status; one waiting on you still does.
+        // Chats with no activity for 30 min (e.g. an interrupted turn stuck on "thinking") don't decide the status; one waiting on you still does,
+        // and so does one whose subagents / background commands are still running (those time out on their own, see checkLiveness).
         let recent = sessions.values.filter { s in
-            s.phase != .ended && (s.phase == .waiting || Date().timeIntervalSince(max(s.lastEvent, s.narrationAt ?? .distantPast)) < 1800)
+            let p = s.effectivePhase
+            return p != .ended && (p == .waiting || p == .agents || Date().timeIntervalSince(max(s.lastEvent, s.narrationAt ?? .distantPast)) < 1800)
         }
-        return recent.map(\.phase).max { $0.priority < $1.priority } ?? .idle
+        return recent.map(\.effectivePhase).max { $0.priority < $1.priority } ?? .idle
+    }
+
+    /// Total subagents and background commands still running, over all chats.
+    var runningCounts: (agents: Int, tasks: Int) {
+        sessions.values.filter { $0.phase != .ended }.reduce((0, 0)) { ($0.0 + $1.runningAgents.count, $0.1 + $1.runningTasks.count) }
+    }
+
+    /// The status line: "RUNNING · 2 AGENTS" while only background work is left, else the phase title.
+    var globalTitle: String {
+        let p = globalPhase
+        guard p == .agents else { return p.title }
+        let c = runningCounts
+        return "RUNNING · " + waitingText(agents: c.agents, tasks: c.tasks).uppercased()
     }
 
     // MARK: ingest
@@ -407,6 +597,8 @@ final class Monitor {
             let t = transcriptTitle(tp)
             if !t.isEmpty { s.chatTitle = t }
             if let u = transcriptLastUsage(tp) { s.tokens = u.tokens; s.tokensModel = u.model; s.tokensAt = Date() }
+            let app = transcriptApp(tp)
+            if !app.isEmpty { s.app = app }
         }
         s.lastEvent = Date()
         if s.phase == .ended && ev != "SessionEnd" { s.endedAt = nil; s.setPhase(.idle) }
@@ -416,11 +608,19 @@ final class Monitor {
         switch ev {
         case "SessionStart":
             if s.phase == .ended || s.phase == .done { s.setPhase(.idle) }
-            push(s, nil, "START", "session", "Session \(j["source"] as? String ?? "start")", s.cwd)
+            let src = j["source"] as? String ?? "start"
+            // A fresh process for this chat (app restarted, or the chat reopened): whatever the old process was still
+            // running in the background died with it. ("compact" and "clear" keep the same process.)
+            if src == "startup" || src == "resume" {
+                let n = s.endAll("chat restarted")
+                if n > 0 { push(s, nil, "NOTE", "agent", "Chat restarted", "\(n) background job\(n == 1 ? "" : "s") from before the restart stopped") }
+            }
+            push(s, nil, "START", "session", "Session \(src)", s.cwd)
 
         case "SessionEnd":
             if control.sessionId == sid { endControl() }
             s.inflight.removeAll()
+            s.endAll("chat closed")
             s.setPhase(.ended)
             s.endedAt = Date()
             push(s, nil, "END", "session", "Session ended", j["reason"] as? String ?? "")
@@ -475,7 +675,12 @@ final class Monitor {
             let finalText = clean(j["last_assistant_message"] as? String ?? "")
             // The final reply usually also arrives as narration; don't print it twice.
             push(s, nil, "DONE", "stop", "Turn complete", s.lastNarration.hasPrefix(String(finalText.prefix(60))) && !finalText.isEmpty ? "" : finalText, max: 700)
-            speak("\(spoken(s.name)) is done.", "done")
+            if s.waitingOn.isEmpty {
+                speak("\(spoken(s.name)) is done.", "done")
+            } else {
+                push(s, nil, "NOTE", "agent", "Reply finished, still running", s.waitingOn)
+                speak("\(spoken(s.name)) replied. Still waiting on \(s.waitingOn).", "done")
+            }
             if !s.lastMessage.isEmpty { speak(firstSentence(j["last_assistant_message"] as? String ?? s.lastMessage), "summary", .low) }
             sound("Glass")
 
@@ -493,18 +698,29 @@ final class Monitor {
         case "SubagentStart":
             let id = agentId ?? UUID().uuidString
             let type = j["agent_type"] as? String ?? "agent"
-            let desc = s.pendingAgentDescs.isEmpty ? type : s.pendingAgentDescs.removeFirst()
-            let a = AgentInfo(id: id, type: type, desc: desc)
-            s.agents[id] = a
-            s.agentOrder.append(id)
-            push(s, type, "AGENT+", "agent", "Subagent launched", desc)
-            speak("Launching \(spoken(type)) agent.", "agents", .low)
+            if let a = s.agents[id] {
+                // Same agent again: resumed with SendMessage (or the launch reply got here first). One lane, not a second one.
+                let was = a.ended != nil
+                if let i = s.pendingAgentDescs.firstIndex(of: a.desc) { s.pendingAgentDescs.remove(at: i) }
+                if a.type == "agent" || a.type.isEmpty { a.type = type }
+                a.revive()
+                push(s, a.type, "AGENT+", "agent", was ? "Subagent resumed" : "Subagent launched", a.desc)
+            } else {
+                let desc = s.pendingAgentDescs.isEmpty ? type : s.pendingAgentDescs.removeFirst()
+                let a = agent(s, id, type: type)
+                a.desc = desc
+                push(s, type, "AGENT+", "agent", "Subagent launched", desc)
+                speak("Launching \(spoken(type)) agent.", "agents", .low)
+            }
+            if let p = j["agent_transcript_path"] as? String, !p.isEmpty { s.agents[id]?.transcriptPath = p }
 
         case "SubagentStop":
             if let id = agentId, let a = s.agents[id] {
-                a.ended = Date()
-                push(s, a.type, "AGENT✓", "agent", "Subagent finished", a.desc)
-                speak("\(spoken(a.type)) agent finished.", "agents", .low)
+                if let p = j["agent_transcript_path"] as? String, !p.isEmpty { a.transcriptPath = p }
+                if a.finish() {
+                    push(s, a.type, "AGENT✓", "agent", "Subagent finished", a.desc)
+                    speak("\(spoken(a.type)) agent finished.", "agents", .low)
+                }
             } else {
                 push(s, j["agent_type"] as? String, "AGENT✓", "agent", "Subagent finished", "")
             }
@@ -531,17 +747,35 @@ final class Monitor {
         let tool = j["tool_name"] as? String ?? "?"
         let input = j["tool_input"] as? [String: Any] ?? [:]
         let tuid = j["tool_use_id"] as? String ?? UUID().uuidString
-        let kind = ToolKind.classify(tool)
+        let (kind, note) = ToolKind.classify(tool, input: input)
         let label = Self.label(tool)
-        let detail = Self.detail(tool, input)
+        let base = Self.detail(tool, input)
+        let detail = note.isEmpty ? base : base.isEmpty ? note : "\(base) · \(note)"
         s.toolCount += 1
         s.kindCounts[kind.rawValue, default: 0] += 1
 
-        if let agentId, let a = s.agents[agentId] {
+        if let agentId {
+            // A subagent's own tool. Unknown agents (started before the HUD, or their start event went missing) get a lane now.
+            let a = agent(s, agentId, type: j["agent_type"] as? String)
+            if let e = a.ended, Date().timeIntervalSince(e) > 2 {
+                a.revive()
+                push(s, a.type, "AGENT+", "agent", "Subagent working again", a.desc)
+            }
             a.toolCount += 1; a.lastTool = label; a.lastDetail = detail
-        } else if agentId == nil {
+            a.lastEvent = Date(); a.inflight[tuid] = Date()
+        } else {
             s.inflight[tuid] = Inflight(label: label, detail: detail, kind: kind, start: Date())
             if kind == .agent { s.pendingAgentDescs.append(detail) }
+            if tool == "SendMessage", let to = input["to"] as? String,
+               let a = s.agents[to] ?? s.agents.values.first(where: { $0.desc == to }), a.ended != nil {
+                a.revive()   // a finished agent picks up a new message and works again
+                push(s, a.type, "AGENT+", "agent", "Subagent resumed", a.desc)
+            }
+            if tool == "TaskStop" || tool == "KillShell" || tool == "KillBash",
+               let id = (input["task_id"] as? String) ?? (input["shell_id"] as? String) ?? (input["id"] as? String) {
+                if let a = s.agents[id], a.finish("stopped") { push(s, a.type, "AGENT✓", "agent", "Subagent stopped", a.desc) }
+                if let t = s.tasks[id], t.finish("stopped") { push(s, nil, "TASK✓", "shell", "Background command stopped", t.label) }
+            }
             s.recompute()
         }
         // Subagents that drive the screen still own the screen.
@@ -560,13 +794,49 @@ final class Monitor {
 
     private func post(_ s: Session, _ agentId: String?, _ j: [String: Any], failed: Bool, denied: Bool) {
         let tool = j["tool_name"] as? String ?? "?"
-        let kind = ToolKind.classify(tool)
         let tuid = j["tool_use_id"] as? String
+        // The kind it had when it started (safari-control's steps file may have changed since).
+        let kind = tuid.flatMap { s.inflight[$0]?.kind } ?? ToolKind.classify(tool, input: j["tool_input"] as? [String: Any] ?? [:]).kind
         if failed { s.errorCount += 1 }
+        if let agentId, let a = s.agents[agentId] {
+            if let tuid { a.inflight.removeValue(forKey: tuid) }
+            a.lastEvent = Date()
+        }
         if let tuid { s.inflight.removeValue(forKey: tuid) }
         else if let k = s.inflight.first(where: { $0.value.label == Self.label(tool) })?.key { s.inflight.removeValue(forKey: k) }
-        if kind == .agent, let a = s.agents.values.first(where: { $0.ended == nil && $0.desc == Self.detail(tool, j["tool_input"] as? [String: Any] ?? [:]) }) {
-            a.ended = Date()
+        let input = j["tool_input"] as? [String: Any] ?? [:]
+        let resp = j["tool_response"] as? [String: Any] ?? [:]
+        if agentId == nil, kind == .agent {
+            let desc = Self.detail(tool, input)
+            let rid = (resp["agentId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if resp["status"] as? String == "async_launched" || resp["isAsync"] as? Bool == true {
+                // Background agent: the tool returns right away but the agent keeps working until its task notice
+                // (or SubagentStop) arrives. Not finished yet.
+                if let rid {
+                    let known = s.agents[rid] != nil
+                    let a = agent(s, rid, type: (input["subagent_type"] as? String) ?? "general-purpose")
+                    a.background = true
+                    if !known || a.desc == a.type || a.desc.isEmpty {
+                        a.desc = (resp["description"] as? String).map { oneLine($0) } ?? desc
+                        if let i = s.pendingAgentDescs.firstIndex(of: desc) { s.pendingAgentDescs.remove(at: i) }
+                    }
+                }
+            } else {
+                // Foreground agent: the tool returns when the agent is done.
+                let a = rid.flatMap { s.agents[$0] } ?? s.agents.values.first(where: { $0.ended == nil && $0.desc == desc })
+                if let a, a.finish(failed ? "failed" : "") { push(s, a.type, "AGENT✓", "agent", "Subagent finished", a.desc) }
+            }
+        }
+        if agentId == nil, let bid = resp["backgroundTaskId"] as? String, !bid.isEmpty, s.tasks[bid] == nil {
+            // Background command: runs until its task notice; give up after its own time limit (default 30 min, max 2 h).
+            let ms = (input["timeout"] as? NSNumber)?.doubleValue ?? 1_800_000
+            let t = BgTask(id: bid, label: Self.detail(tool, input), limit: min(max(ms / 1000, 60), 7200) + 120)
+            s.tasks[bid] = t
+            s.taskOrder.append(bid)
+            if s.taskOrder.count > 40, let old = s.taskOrder.first(where: { s.tasks[$0]?.ended != nil }) {
+                s.taskOrder.removeAll { $0 == old }; s.tasks.removeValue(forKey: old)
+            }
+            push(s, nil, "TASK+", "shell", "Background command started", t.label)
         }
         if kind == .takeover || kind == .appControl {
             control.inflight = max(0, control.inflight - 1)
@@ -583,6 +853,72 @@ final class Monitor {
             push(s, agentId.flatMap { s.agents[$0]?.type }, denied ? "DENIED" : "FAIL", kind.rawValue, Self.label(tool),
                  oneLine(j["error"] as? String ?? (j["reason"] as? String ?? "")), agentId: agentId)
         }
+    }
+
+    // MARK: subagents and background commands
+
+    /// The chat's record for a subagent, created on first sight (one per agent id, however often it starts).
+    func agent(_ s: Session, _ id: String, type: String?) -> AgentInfo {
+        if let a = s.agents[id] {
+            if let type, !type.isEmpty, a.type == "agent" { a.type = type; if a.desc == "agent" { a.desc = type } }
+            return a
+        }
+        let t = (type?.isEmpty == false ? type : nil) ?? "agent"
+        let a = AgentInfo(id: id, type: t, desc: t)
+        a.transcriptPath = s.subagentTranscript(id)
+        s.agents[id] = a
+        s.agentOrder.append(id)
+        // Keep the list short: forget the oldest finished agents.
+        while s.agentOrder.count > 40, let old = s.agentOrder.first(where: { s.agents[$0]?.ended != nil }) {
+            s.agentOrder.removeAll { $0 == old }; s.agents.removeValue(forKey: old)
+        }
+        return a
+    }
+
+    /// A "<task-notification>" the chat app writes into the transcript when a background agent or command stops
+    /// (status completed / failed / killed / stopped). Works for agents whose SubagentStop never arrives.
+    func taskNotice(_ s: Session, _ text: String) -> Bool {
+        func all(_ pattern: String) -> [String] {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+            let ns = text as NSString
+            return re.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
+        }
+        let status = all("<status>([^<]+)</status>").first?.trimmingCharacters(in: .whitespaces) ?? "completed"
+        guard ["completed", "failed", "killed", "stopped", "error", "cancelled", "canceled", "timeout", "timed_out"].contains(status) else { return false }
+        let reason = status == "completed" ? "" : status
+        var hit = false
+        for id in all("<task-id>([^<]+)</task-id>") {
+            if let a = s.agents[id], a.finish(reason) {
+                push(s, a.type, "AGENT✓", "agent", reason.isEmpty ? "Subagent finished" : "Subagent \(status)", a.desc)
+                hit = true
+            } else if let t = s.tasks[id], t.finish(reason) {
+                push(s, nil, "TASK✓", "shell", reason.isEmpty ? "Background command finished" : "Background command \(status)", t.label)
+                hit = true
+            }
+        }
+        return hit
+    }
+
+    /// Subagents and background commands that never report back (chat killed, app restarted, events lost) must not stay
+    /// "running" forever. A subagent counts as gone after 10 min with no hook event and no write to its own transcript
+    /// (20 min while one of its tools is still running); a background command after its own time limit.
+    @discardableResult func checkLiveness(_ s: Session, now: Date = Date()) -> Bool {
+        var dirty = false
+        for a in s.runningAgents {
+            var seen = a.lastEvent
+            if !a.transcriptPath.isEmpty, let m = (try? FileManager.default.attributesOfItem(atPath: a.transcriptPath))?[.modificationDate] as? Date, m > seen { seen = m }
+            let quiet = now.timeIntervalSince(seen)
+            if quiet > (a.inflight.isEmpty ? 600 : 1200), a.finish("lost", at: now) {
+                push(s, a.type, "AGENT✓", "agent", "Subagent stopped reporting", "no activity for \(Int(quiet / 60)) min, no longer counted as running")
+                dirty = true
+            }
+        }
+        for t in s.runningTasks where now.timeIntervalSince(t.started) > t.limit {
+            t.finish("timeout", at: now)
+            push(s, nil, "TASK✓", "shell", "Background command no longer counted", "\(t.label) (past its \(Int((t.limit - 120) / 60)) min limit)")
+            dirty = true
+        }
+        return dirty
     }
 
     // MARK: computer-control gate
@@ -609,7 +945,14 @@ final class Monitor {
         return true
     }
 
-    private func beginControl(_ s: Session, _ label: String, _ detail: String) {
+    /// A screen action reported back (finished).
+    func screenActionDone() {
+        control.inflight = max(0, control.inflight - 1)
+        control.lastActivity = Date()
+        control.lastPost = Date()
+    }
+
+    func beginControl(_ s: Session, _ label: String, _ detail: String) {
         if !control.active {
             control.active = true
             control.since = Date()
@@ -706,12 +1049,17 @@ final class Monitor {
             }
             if !stale.isEmpty { stale.keys.forEach { s.inflight.removeValue(forKey: $0) }; s.recompute(); dirty = true }
         }
+        if now.timeIntervalSince(lastLiveness) > 5 {
+            lastLiveness = now
+            for s in sessions.values where checkLiveness(s, now: now) { dirty = true }
+        }
         if dirty { changed() }
     }
 
     // MARK: helpers
 
     private func changed() {
+        sessions.values.forEach { $0.syncShown() }
         guard !changePending else { return }
         changePending = true
         DispatchQueue.main.async { [weak self] in
@@ -720,8 +1068,20 @@ final class Monitor {
         }
     }
 
-    private func push(_ s: Session, _ agent: String?, _ ev: String, _ kind: String, _ label: String, _ detail: String, agentId: String? = nil, max: Int = 110) {
-        let item = FeedItem(t: Date(), sid: s.id, session: s.name, agent: agent, agentId: agentId, ev: ev, kind: kind, label: label, detail: oneLine(detail, max))
+    func notifyChanged() { changed() }
+    func onSpeakDone(_ s: Session) { speak("\(spoken(s.name)) is done.", "done") }
+    func pushItem(_ item: FeedItem) {
+        feed.append(item)
+        if feed.count > 400 { feed.removeFirst(feed.count - 400) }
+        onFeed?(item)
+    }
+
+    /// Collects feed lines instead of sending them (used while catching up on an Enchanté chat's history).
+    var replay: [FeedItem]?
+
+    func push(_ s: Session, _ agent: String?, _ ev: String, _ kind: String, _ label: String, _ detail: String, agentId: String? = nil, max: Int = 110, at: Date? = nil) {
+        let item = FeedItem(t: at ?? Date(), sid: s.id, session: s.name, agent: agent, agentId: agentId, ev: ev, kind: kind, label: label, detail: oneLine(detail, max))
+        if replay != nil { replay!.append(item); return }
         feed.append(item)
         if feed.count > 400 { feed.removeFirst(feed.count - 400) }
         onFeed?(item)
@@ -729,7 +1089,7 @@ final class Monitor {
 
     private var lastSound: [String: Date] = [:]
     func sound(_ name: String) {
-        guard settings.sounds else { return }
+        guard settings.sounds, !muted else { return }
         if let t = lastSound[name], Date().timeIntervalSince(t) < 1.2 { return }
         lastSound[name] = Date()
         NSSound(named: NSSound.Name(name))?.play()
@@ -809,6 +1169,13 @@ final class Monitor {
                    let t = d["customTitle"] as? String, !t.trimmingCharacters(in: .whitespaces).isEmpty {
                     s.chatTitle = oneLine(t, 80); dirty = true; continue
                 }
+                // A background agent or command stopped: the chat app notes it in the transcript.
+                if line.range(of: Data("<task-notification>".utf8)) != nil, line.count < 8 << 20,
+                   let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                    let text = (d["content"] as? String) ?? ((d["message"] as? [String: Any])?["content"] as? String) ?? ""
+                    if text.hasPrefix("<task-notification>"), taskNotice(s, text) { dirty = true }
+                    continue
+                }
                 guard line.count < 4 << 20, line.range(of: Data("\"type\":\"assistant\"".utf8)) != nil,
                       let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                       d["isSidechain"] as? Bool != true else { continue }
@@ -854,21 +1221,39 @@ final class Monitor {
         var sess: [[String: Any]] = []
         for s in sessions.values.sorted(by: { $0.started < $1.started }) {
             let top = s.topInflight
-            sess.append([
-                "id": s.id, "name": s.name, "chatTitle": s.chatTitle, "cwd": s.cwd, "phase": s.phase.rawValue, "title": s.phase.title,
+            s.syncShown()
+            let eff = s.effectivePhase
+            let tasks: [[String: Any]] = s.taskOrder.compactMap { s.tasks[$0] }.suffix(12).map { t in
+                ["id": t.id, "label": t.label, "started": ms(t.started), "ended": t.ended.map(ms) ?? 0, "endReason": t.endReason]
+            }
+            // Every running agent, plus the latest finished ones (one entry per agent id).
+            let list = s.agentOrder.compactMap { s.agents[$0] }
+            let keep = list.enumerated().filter { $0.element.ended == nil || $0.offset >= list.count - 12 }.map(\.element)
+            let agents: [[String: Any]] = keep.map { a in
+                ["id": a.id, "type": a.type, "desc": a.desc, "started": ms(a.started), "ended": a.ended.map(ms) ?? 0,
+                 "tools": a.toolCount, "last": a.lastTool, "lastDetail": a.lastDetail, "endReason": a.endReason,
+                 "background": a.background, "lastEvent": ms(a.lastEvent)]
+            }
+            let history: [[String: Any]] = s.history.suffix(120).map { ["t": ms($0.0), "p": $0.1.rawValue] }
+            var o: [String: Any] = [
+                "id": s.id, "name": s.name, "chatTitle": s.chatTitle, "cwd": s.cwd, "phase": eff.rawValue, "title": eff.title,
                 "phaseSince": ms(s.phaseSince), "started": ms(s.started), "lastEvent": ms(s.lastEvent),
                 "tool": top?.label ?? "", "detail": top?.detail ?? "", "kind": top?.kind.rawValue ?? "",
                 "inflight": s.inflight.count, "toolCount": s.toolCount, "errorCount": s.errorCount,
+            ]
+            o.merge([
                 "lastPrompt": s.lastPrompt, "lastMessage": s.lastMessage, "waitReason": s.waitReason,
                 "mode": s.permissionMode, "kinds": s.kindCounts, "effort": s.effort,
-                "transcript": (s.transcriptPath as NSString).lastPathComponent, "lastPromptAt": s.lastPromptAt.map(ms) ?? 0, "narration": s.lastNarration, "narrationAt": s.narrationAt.map(ms) ?? 0,
+                "transcript": (s.transcriptPath as NSString).lastPathComponent, "lastPromptAt": s.lastPromptAt.map(ms) ?? 0,
+                "narration": s.lastNarration, "narrationAt": s.narrationAt.map(ms) ?? 0,
                 "usage": s.usage, "usageAt": s.usageAt.map(ms) ?? 0,
-                "history": s.history.suffix(120).map { ["t": ms($0.0), "p": $0.1.rawValue] },
-                "agents": s.agentOrder.compactMap { s.agents[$0] }.suffix(12).map { a -> [String: Any] in
-                    ["id": a.id, "type": a.type, "desc": a.desc, "started": ms(a.started), "ended": a.ended.map(ms) ?? 0,
-                     "tools": a.toolCount, "last": a.lastTool, "lastDetail": a.lastDetail]
-                },
-            ])
+            ] as [String: Any]) { $1 }
+            o.merge([
+                "basePhase": s.phase.rawValue, "waitingOn": s.waitingOn, "app": s.app,
+                "runningAgents": s.runningAgents.count, "runningTasks": s.runningTasks.count,
+                "history": history, "agents": agents, "tasks": tasks,
+            ] as [String: Any]) { $1 }
+            sess.append(o)
             sess[sess.count - 1]["tokens"] = s.tokens
             sess[sess.count - 1]["tokensModel"] = s.tokensModel
             sess[sess.count - 1]["tokensAt"] = s.tokensAt.map(ms) ?? 0
@@ -879,8 +1264,10 @@ final class Monitor {
                     "remaining": g.remaining, "full": g.full, "userBusy": g.userBusy, "waited": now.timeIntervalSince(g.started), "queued": gates.count - 1]
         }
         let gp = globalPhase
+        let rc = runningCounts
         return [
-            "now": ms(now), "phase": gp.rawValue, "title": gp.title, "events": eventCount,
+            "now": ms(now), "phase": gp.rawValue, "title": globalTitle, "events": eventCount,
+            "runningAgents": rc.agents, "runningTasks": rc.tasks,
             "control": ["active": control.active, "executing": control.inflight > 0, "since": control.since.map(ms) ?? 0,
                         "lastActivity": ms(control.lastActivity), "label": control.label, "detail": control.detail,
                         "session": control.sessionId.flatMap { sessions[$0]?.name } ?? "",

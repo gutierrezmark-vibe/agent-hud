@@ -1,0 +1,174 @@
+import Foundation
+
+/// `AgentHUD --selftest <folder>`: feeds made-up hook events and transcript lines (written into <folder>) through the
+/// real Monitor and checks the resulting status. No network, no window. Exit code 0 = all passed.
+enum SelfTest {
+    static var failures = 0
+    static var count = 0
+
+    static func check(_ ok: Bool, _ what: String) {
+        count += 1
+        if !ok { failures += 1 }
+        print("\(ok ? "PASS" : "FAIL")  \(what)")
+    }
+
+    static func ev(_ m: Monitor, _ name: String, _ sid: String, _ extra: [String: Any] = [:]) {
+        var j: [String: Any] = ["hook_event_name": name, "session_id": sid, "cwd": "/Users/test/project"]
+        for (k, v) in extra { j[k] = v }
+        m.ingest(j) { _ in }
+    }
+
+    static func append(_ path: String, _ objs: [[String: Any]]) {
+        var d = FileManager.default.contents(atPath: path) ?? Data()
+        for o in objs { d.append(try! JSONSerialization.data(withJSONObject: o)); d.append(0x0A) }
+        FileManager.default.createFile(atPath: path, contents: d)
+    }
+
+    static func notice(_ id: String, _ status: String) -> [String: Any] {
+        ["type": "queue-operation", "operation": "enqueue",
+         "content": "<task-notification>\n<task-id>\(id)</task-id>\n<status>\(status)</status>\n<summary>Agent finished</summary>\n</task-notification>"]
+    }
+
+    static func run(dir: String) -> Int32 {
+        let fm = FileManager.default
+        let root = (dir as NSString).appendingPathComponent("selftest-\(Int(Date().timeIntervalSince1970))")
+        try? fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+        let m = Monitor()
+        m.muted = true
+        m.enchanteDir = root + "/enchante"   // never the real one
+
+        // 1. The screenshot case: the chat's reply ends while its background subagent keeps working.
+        let sid = "chat-1"
+        let tp = root + "/chat-1.jsonl"
+        append(tp, [["type": "user", "entrypoint": "sdk-ts", "message": ["role": "user", "content": "see if you can make sense of this email"]]])
+        ev(m, "SessionStart", sid, ["source": "startup", "transcript_path": tp])
+        check(m.sessions[sid]?.app == "Brio", "app read from transcript entrypoint (sdk-ts = Brio)")
+        ev(m, "UserPromptSubmit", sid, ["prompt": "build the kit"])
+        ev(m, "PreToolUse", sid, ["tool_name": "Agent", "tool_use_id": "t1", "tool_input": ["description": "Build stencil kit", "subagent_type": "general-purpose", "run_in_background": true]])
+        ev(m, "SubagentStart", sid, ["agent_id": "A1", "agent_type": "general-purpose"])
+        ev(m, "PostToolUse", sid, ["tool_name": "Agent", "tool_use_id": "t1", "tool_input": ["description": "Build stencil kit"],
+                                   "tool_response": ["isAsync": true, "status": "async_launched", "agentId": "A1", "description": "Build stencil kit"]])
+        let s = m.sessions[sid]!
+        check(s.agents["A1"]?.ended == nil, "background agent is still running after its launch returns")
+        check(s.agents["A1"]?.desc == "Build stencil kit", "background agent keeps its description")
+        ev(m, "Stop", sid, ["last_assistant_message": "I've started a helper."])
+        check(s.phase == .done, "chat's own reply is done")
+        check(s.effectivePhase == .agents, "chat shows RUNNING (waiting on agents), not DONE")
+        check(m.globalPhase == .agents, "menu bar / top status follows the running agent")
+        check(m.globalTitle == "RUNNING · 1 AGENT", "status text: \(m.globalTitle)")
+        ev(m, "PreToolUse", sid, ["agent_id": "A1", "agent_type": "general-purpose", "tool_name": "Read", "tool_use_id": "a1", "tool_input": ["file_path": "/x/map.md"]])
+        ev(m, "PostToolUse", sid, ["agent_id": "A1", "tool_name": "Read", "tool_use_id": "a1", "tool_input": ["file_path": "/x/map.md"]])
+        check(s.agents["A1"]?.toolCount == 1, "subagent's own tools are counted on its lane")
+        check(s.phase == .done && s.effectivePhase == .agents, "subagent tools don't change the finished main reply")
+        ev(m, "SubagentStop", sid, ["agent_id": "A1", "agent_type": "general-purpose"])
+        check(s.effectivePhase == .done, "DONE once the last subagent finishes")
+        check(m.globalTitle == "DONE", "status text back to DONE")
+
+        // 2. Resumed with SendMessage: same lane, no duplicate.
+        ev(m, "PreToolUse", sid, ["tool_name": "SendMessage", "tool_use_id": "t2", "tool_input": ["to": "A1", "message": "more"]])
+        check(s.agents["A1"]?.ended == nil, "SendMessage brings the finished agent back to running")
+        ev(m, "SubagentStart", sid, ["agent_id": "A1", "agent_type": "general-purpose"])
+        check(s.agentOrder.filter { $0 == "A1" }.count == 1, "agent resumed twice still has one lane (was the '6 panels, 3 shown' bug)")
+        check(s.agents["A1"]?.desc == "Build stencil kit", "resumed agent keeps its description")
+
+        // 3. Its finish arrives only as a task notice in the transcript (no SubagentStop).
+        m.tailTranscripts()   // catch up to the end first
+        append(tp, [notice("A1", "completed")])
+        m.tailTranscripts()
+        check(s.agents["A1"]?.ended != nil, "task notice in the transcript finishes the agent")
+
+        // 4. Background command.
+        ev(m, "PreToolUse", sid, ["tool_name": "Bash", "tool_use_id": "t3", "tool_input": ["command": "sleep 480", "description": "Keep-awake timer", "run_in_background": true]])
+        ev(m, "PostToolUse", sid, ["tool_name": "Bash", "tool_use_id": "t3", "tool_input": ["command": "sleep 480", "description": "Keep-awake timer", "run_in_background": true],
+                                   "tool_response": ["stdout": "", "backgroundTaskId": "B1"]])
+        ev(m, "Stop", sid, ["last_assistant_message": "Timer started."])
+        check(s.effectivePhase == .agents && s.waitingOn == "1 command", "background command keeps the chat running: \(s.waitingOn)")
+        append(tp, [notice("B1", "completed")])
+        m.tailTranscripts()
+        check(s.runningTasks.isEmpty && s.effectivePhase == .done, "command's task notice ends it")
+
+        // 5. A subagent that never reports back times out.
+        ev(m, "PreToolUse", sid, ["tool_name": "Agent", "tool_use_id": "t4", "tool_input": ["description": "Lost helper"]])
+        ev(m, "SubagentStart", sid, ["agent_id": "A2", "agent_type": "camden"])
+        ev(m, "PostToolUse", sid, ["tool_name": "Agent", "tool_use_id": "t4", "tool_input": ["description": "Lost helper"],
+                                   "tool_response": ["status": "async_launched", "agentId": "A2"]])
+        ev(m, "Stop", sid, [:])
+        m.checkLiveness(s, now: Date().addingTimeInterval(5 * 60))
+        check(s.agents["A2"]?.ended == nil, "quiet for 5 min: still counted as running")
+        m.checkLiveness(s, now: Date().addingTimeInterval(11 * 60))
+        check(s.agents["A2"]?.endReason == "lost" && s.effectivePhase == .done, "quiet for 11 min: no longer running")
+
+        // 6. Chat restarted: what it ran in the background died with it.
+        ev(m, "PreToolUse", sid, ["tool_name": "Agent", "tool_use_id": "t5", "tool_input": ["description": "Helper 3"]])
+        ev(m, "SubagentStart", sid, ["agent_id": "A3", "agent_type": "tommy"])
+        ev(m, "PostToolUse", sid, ["tool_name": "Agent", "tool_use_id": "t5", "tool_input": ["description": "Helper 3"], "tool_response": ["status": "async_launched", "agentId": "A3"]])
+        ev(m, "SessionStart", sid, ["source": "compact"])
+        check(s.agents["A3"]?.ended == nil, "compaction keeps background agents")
+        ev(m, "SessionStart", sid, ["source": "resume"])
+        check(s.agents["A3"]?.endReason == "chat restarted", "restart ends them")
+
+        // 7. Foreground (normal) agent: done when its tool returns.
+        ev(m, "PreToolUse", sid, ["tool_name": "Agent", "tool_use_id": "t6", "tool_input": ["description": "Quick look"]])
+        ev(m, "SubagentStart", sid, ["agent_id": "A4", "agent_type": "Explore"])
+        check(s.agents["A4"]?.desc == "Quick look", "agent description matched from its launch")
+        ev(m, "PostToolUse", sid, ["tool_name": "Agent", "tool_use_id": "t6", "tool_input": ["description": "Quick look"], "tool_response": ["status": "completed", "agentId": "A4"]])
+        check(s.agents["A4"]?.ended != nil, "foreground agent finished when the tool returned")
+
+        // 8. Two chats: the overall status is the most active one.
+        ev(m, "UserPromptSubmit", "chat-2", ["prompt": "hi"])
+        ev(m, "PreToolUse", "chat-2", ["tool_name": "Bash", "tool_use_id": "c2", "tool_input": ["command": "ls"]])
+        check(m.globalPhase == .working, "WORKING chat outranks a DONE chat")
+
+        // 9. Brio screen control (safari-control reads its steps from action.json next to it).
+        let tools = root + "/screen-tools"
+        try? fm.createDirectory(atPath: tools, withIntermediateDirectories: true)
+        func steps(_ list: [String]) { fm.createFile(atPath: tools + "/action.json", contents: try! JSONSerialization.data(withJSONObject: list.map { ["do": $0] })) }
+        let cmd = "\"" + tools + "/safari-control\""
+        steps(["activate", "click"]);  check(ToolKind.classify("Bash", input: ["command": cmd]).kind == .takeover, "safari-control click = takes the screen")
+        steps(["type"]);               check(ToolKind.classify("Bash", input: ["command": cmd]).kind == .takeover, "safari-control type = takes the screen")
+        steps(["read", "status"]);     check(ToolKind.classify("Bash", input: ["command": cmd]).kind == .observe, "safari-control read = only watching")
+        steps(["js"]);                 check(ToolKind.classify("Bash", input: ["command": cmd]).kind == .appControl, "safari-control js = operating Safari, no mouse")
+        check(ToolKind.classify("Bash", input: ["command": "screencapture -x -o -l 123 /tmp/a.png"]).kind == .observe, "screencapture = watching")
+        check(ToolKind.classify("Bash", input: ["command": "osascript -e 'tell application \"System Events\" to keystroke \"a\"'"]).kind == .takeover, "System Events keystroke = takes the screen")
+        check(ToolKind.classify("Bash", input: ["command": "osascript -e 'tell application \"Safari\" to get URL of front document'"]).kind == .appControl, "Safari AppleScript = operating app")
+        check(ToolKind.classify("Bash", input: ["command": "git status"]).kind == .shell, "ordinary command stays a command")
+        if m.settings.gateEnabled {
+            steps(["click"])
+            var answer: String?
+            m.ingest(["hook_event_name": "PreToolUse", "session_id": "chat-3", "cwd": "/Users/test/p", "tool_name": "Bash", "tool_use_id": "g1",
+                      "tool_input": ["command": cmd, "description": "Click Save in Modeler"]]) { answer = $0 }
+            check(m.gates.count == 1 && answer == nil, "Brio click is held for the countdown (warning shown)")
+            m.resolveGate(proceed: false)
+            check(answer?.contains("\"deny\"") == true, "BLOCK sends Brio a deny answer")
+        } else {
+            print("SKIP  gate test (warning switched off in settings)")
+        }
+
+        // 10. Enchanté: read from its transcript files.
+        let ed = root + "/enchante"
+        try? fm.createDirectory(atPath: ed, withIntermediateDirectories: true)
+        m.enchanteRunning = { true }
+        let ep = ed + "/E1.jsonl"
+        append(ep, [["type": "ai-title", "aiTitle": "camunda stencils", "sessionId": "E1"],
+                    ["type": "user", "cwd": "/Users/test", "timestamp": "2026-12-11T15:00:00.000Z", "message": ["content": "Make a stencil"]],
+                    ["type": "assistant", "cwd": "/Users/test", "stop_reason": "tool_use", "timestamp": "2026-12-11T15:00:05.000Z",
+                     "message": ["content": [["type": "tool_use", "id": "e1", "name": "native-tools___bash", "input": ["command": "ls ~/Desktop"]]]]]])
+        m.scanEnchante()
+        let e = m.sessions["enchante-E1"]
+        check(e?.app == "Enchanté" && e?.chatTitle == "camunda stencils", "Enchanté chat found, titled from its log")
+        check(e?.phase == .working, "Enchanté chat running a command shows WORKING")
+        append(ep, [["type": "user", "message": ["content": [["type": "tool_result", "tool_use_id": "e1", "content": "ok"]]]],
+                    ["type": "assistant", "stop_reason": "end_turn", "message": ["content": [["type": "text", "text": "Done, here it is."]]]]])
+        m.scanEnchante()
+        check(e?.phase == .done && e?.lastMessage == "Done, here it is.", "Enchanté reply finished shows DONE")
+        append(ep, [["type": "user", "message": ["content": "again"]]])
+        m.scanEnchante()
+        m.enchanteRunning = { false }
+        m.scanEnchante()
+        check(e?.phase == .done, "Enchanté quit mid-reply: not left running")
+
+        print("\(count - failures)/\(count) passed")
+        try? fm.removeItem(atPath: root)
+        return failures == 0 ? 0 : 1
+    }
+}
