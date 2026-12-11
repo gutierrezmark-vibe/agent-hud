@@ -35,10 +35,13 @@ Keep the clone where it is: the usage mod loads from it.
 | TAKING CONTROL | Claude asked for the screen; countdown running |
 | IN CONTROL | Claude is driving the mouse/keyboard (holds 20 s after its last action) |
 | NEEDS YOU | Permission prompt, question, approval dialog |
-| DONE / ERROR | Turn finished / failed |
+| RUNNING · 2 AGENTS | The chat's own reply is finished, but subagents or background commands it started are still running |
+| DONE / ERROR | Turn finished (and nothing it started is still running) / failed |
 
 - **Sessions:** current tool, your last prompt, Claude's last reply, subagents, context in use on each chat ("128K / 400K · 32%" with a bar, like the Claude app's Context panel; tokens come from the chat's transcript, the window from the usage mod), a token total in the top bar, model and effort, cost, and prompt-cache warm/cold.
-- **Live telemetry:** one panel per session and per running subagent.
+- **Live telemetry:** one panel per session and per running subagent. Close one with its **×**; it comes back when that chat or agent does something new, or with **N closed · show** in the feed header. Chat lanes hide by themselves after 30 min without activity, finished subagent lanes 2 min after they finish.
+- **Apps:** Claude Code and Brio report through the hooks (Brio runs Claude Code underneath). Enchanté has no hooks; AgentHUD reads its chat logs in `~/Library/Application Support/Enchanté/transcripts/` instead.
+- **Subagents that never report back** (chat closed or restarted) stop counting as running after 10 min without any sign of life (20 min while one of their tools runs); background commands after their own time limit.
 - **Top bar:** the status, session/subagent/event counts, and 5-hour and weekly limit gauges.
 - **Reactor:** size, glow and motion sliders, plus an off switch.
 - **Voice:** choice of voice, speed, and which events are spoken (screen, needs you, done, summaries, errors, subagents).
@@ -48,6 +51,7 @@ Before Claude's first mouse/keyboard action, or after you touch the mouse betwee
 holds that action. You get an amber screen-edge glow, a countdown panel, a sound and a spoken warning.
 While you're using the mouse or keyboard, the countdown resets. **GO NOW** lets the action through.
 **BLOCK**, or 30 s of you still working, denies it with a message telling Claude to ask first.
+Brio drives the screen with scripts rather than Claude Code's computer-use tools; the guard also catches those: `safari-control` steps that click, drag, scroll, type, press keys or bring Safari forward, `osascript` System Events keystrokes/clicks and `cliclick`. Screenshots, `read` steps and Safari JavaScript only show as watching / operating. Enchanté can't be held back (no hooks): the glow and panel show while its log says it is using the mouse or keyboard.
 If an action never reports back (you pressed Esc, say), the screen is released after 60 s.
 The overlay is excluded from screen capture, so Claude's screenshots don't see it.
 
@@ -55,6 +59,7 @@ The overlay is excluded from screen capture, so Claude's screenshots don't see i
 - **Menu bar:** the ◆ shows the global state. Its menu opens the HUD (also at http://127.0.0.1:47823) and toggles the guard, countdown, edge glow, pop-ups, sounds, voice and always-on-top.
 - **HUD window:** drag it by its top bar. **Window → Always on Top** is ⇧⌘T.
 - `scripts/demo.sh` plays a fake session, including a takeover countdown.
+- `.build/release/AgentHUD --selftest <folder>` runs the built-in checks (fake events, no network).
 
 If the app isn't running, the hook gives up in about 10 ms and Claude carries on normally.
 

@@ -10,12 +10,15 @@ enum HUDSnapshot {
         let frame = NSRect(x: 0, y: 0, width: width, height: height)
         let win = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         win.setFrameOrigin(NSPoint(x: -20000, y: -20000))   // off every screen
-        let web = WKWebView(frame: frame, configuration: WKWebViewConfiguration())
+        let cfg = WKWebViewConfiguration()
+        // A local test page (file://) loads its scripts from its own folder.
+        cfg.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
+        let web = WKWebView(frame: frame, configuration: cfg)
         win.contentView = web
         win.orderBack(nil)
         keep = [win, web]
         guard let u = URL(string: url) else { print("bad url"); exit(1) }
-        web.load(URLRequest(url: u))
+        if u.isFileURL { web.loadFileURL(u, allowingReadAccessTo: u.deletingLastPathComponent()) } else { web.load(URLRequest(url: u)) }
         // Give the page time to connect to /stream and draw a few frames.
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
             web.takeSnapshot(with: nil) { img, err in

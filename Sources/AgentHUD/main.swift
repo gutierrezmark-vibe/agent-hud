@@ -357,7 +357,12 @@ if let i = CommandLine.arguments.firstIndex(of: "--render-hud"), i + 1 < Command
     let a = CommandLine.arguments
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
-    MainActor.assumeIsolated { HUDSnapshot.run(a[i + 1], url: i + 2 < a.count ? a[i + 2] : "http://127.0.0.1:\(PORT)/") }
+    // Optional size: --render-hud out.png <url> 1859x1000
+    let size = (i + 3 < a.count ? a[i + 3] : "1680x1000").split(separator: "x").compactMap { Double($0) }
+    MainActor.assumeIsolated {
+        HUDSnapshot.run(a[i + 1], url: i + 2 < a.count ? a[i + 2] : "http://127.0.0.1:\(PORT)/",
+                        width: size.count == 2 ? size[0] : 1680, height: size.count == 2 ? size[1] : 1000)
+    }
     app.run()
 }
 

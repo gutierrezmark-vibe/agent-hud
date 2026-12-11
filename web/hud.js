@@ -16,6 +16,7 @@ const PHASE = {
   control:    { c: '#ff3b30', e: 1.5,  label: 'Controlling your mouse & keyboard' },
   waiting:    { c: '#ff4fd8', e: 0.35, label: 'Waiting on you' },
   compacting: { c: '#6aa8ff', e: 1.2,  label: 'Compacting context' },
+  agents:     { c: '#b48cff', e: 0.7,  label: 'Reply finished, helpers still running' },
   done:       { c: '#4dff9e', e: 0.3,  label: 'Task complete' },
   error:      { c: '#ff3b30', e: 0.5,  label: 'Turn failed' },
   ended:      { c: '#56707a', e: 0.1,  label: 'Offline' },
@@ -28,7 +29,7 @@ const KIND = {
 const EVC = {
   PROMPT: '#ffffff', DONE: '#4dff9e', ASK: '#ff4fd8', NOTE: '#ff4fd8', ARMING: '#ff8a1f', CONTROL: '#ff3b30',
   RELEASED: '#4dff9e', BLOCKED: '#ff3b30', FAIL: '#ff3b30', DENIED: '#ff3b30', 'AGENT+': '#b48cff', 'AGENT✓': '#4dff9e',
-  START: '#4de8ff', END: '#56707a', COMPACT: '#6aa8ff', EVENT: '#8aa4ad',
+  START: '#4de8ff', END: '#56707a', COMPACT: '#6aa8ff', EVENT: '#8aa4ad', 'TASK+': '#ffb02e', 'TASK✓': '#4dff9e',
 };
 
 // ───────────────────────── state ─────────────────────────
@@ -222,6 +223,9 @@ function resize() {
   camera.setViewOffset(w, h, (rw - lw) / 2, (bottom + 14 - 64) / 2 + 40, w, h);
   // Lanes fill the window: no room left for the reactor and its readout, so hide them (status stays in the top bar).
   document.body.classList.toggle('no-center', w - rw - lw - 28 < 320);
+  // The bottom strip (screen control, timeline, tool mix) sits left of the feed. When the feed is so wide that the strip
+  // would be too narrow to read, it runs along the whole bottom instead, so it never disappears.
+  document.body.classList.toggle('full-bottom', w - rw - 40 < 700);
   camera.zoom = RC.size / 100;
   camera.updateProjectionMatrix();
   sizeCanvas($('lanes')); sizeCanvas($('spark'));
@@ -306,9 +310,14 @@ function sizeCanvas(c) {
   c.height = Math.max(1, r.height * devicePixelRatio);
 }
 
-const ACTIVE = new Set(['thinking', 'working', 'observing', 'browsing', 'operating', 'arming', 'control', 'waiting', 'compacting']);
+const ACTIVE = new Set(['thinking', 'working', 'observing', 'browsing', 'operating', 'arming', 'control', 'waiting', 'compacting', 'agents']);
 const IDLE_AFTER = 30 * 60000;   // a chat with no activity for 30 minutes is history: its lane and card are hidden
 const AGENT_AFTER = 120000;      // a finished subagent's lane goes 2 minutes after it finishes
+/** Lanes you closed with ×: key -> time closed. A closed lane stays hidden until that chat or agent does something new. */
+const closed = new Map(Object.entries(JSON.parse(localStorage.getItem('closedLanes') || '{}')));
+const saveClosed = () => localStorage.setItem('closedLanes', JSON.stringify(Object.fromEntries(closed)));
+/** Newest thing that happened on a lane (feed line, or the subagent's own last event). */
+const laneActivity = (key, a) => Math.max((laneFeeds.get(key) || []).reduce((m, f) => Math.max(m, f.t), 0), a ? (a.lastEvent || 0) : 0);
 const pinned = new Set();        // chats you asked to see anyway (click its session card)
 let showIdle = false;            // list idle chats on the left too (click "idle chats hidden")
 /** Time since the chat last did anything (tool, prompt, reply, narration). */
@@ -347,7 +356,16 @@ const ctxRow = (s) => {
 };
 /** What the session is doing right now, in plain words. */
 const doingNow = (s) => s.phase === 'waiting' ? '⚑ ' + (s.waitReason || 'Waiting for your response')
+  : s.phase === 'agents' ? `⧗ Waiting on ${s.waitingOn || 'helpers'}`
   : '▶ ' + (s.tool ? describe(s.tool, s.detail, s.kind).text : (PHASE[s.phase] ?? PHASE.idle).label);
+/** Status line for a chat: what it does now and for how long (for "waiting on agents": since its own reply finished). */
+const statusLine = (s, live, doneWord) => live
+  ? (s.phase === 'agents' ? `${doingNow(s)} · reply finished ${ago(now() - s.phaseSince)}` : `${doingNow(s)} · ${dur(now() - s.phaseSince)}${s.waitingOn ? ` · ${s.waitingOn} running` : ''}`)
+  : isStale(s) ? `Idle · last activity ${ago(idleFor(s))}`
+  : s.phase === 'done' ? `✓ ${doneWord} ${doneWord === 'Done' ? ago(now() - s.phaseSince) : dur(now() - s.phaseSince) + ' ago'}` : (PHASE[s.phase] ?? PHASE.idle).label;
+/** How a subagent ended, in plain words. */
+const endWords = (r) => !r ? 'Finished' : r === 'lost' ? 'Stopped reporting' : r === 'chat restarted' ? 'Stopped: chat restarted'
+  : r === 'chat closed' ? 'Stopped: chat closed' : r === 'killed' || r === 'stopped' ? 'Stopped' : r === 'failed' || r === 'error' ? 'Failed' : r.charAt(0).toUpperCase() + r.slice(1);
 
 /** Compact session cards: live ones first and bright, finished ones dimmed below. */
 function renderSessions() {
@@ -379,13 +397,15 @@ function renderSessions() {
     if (cards[i] !== el) box.insertBefore(el, cards[i] || box.querySelector('.sess-more'));
     const P = PHASE[s.phase] ?? PHASE.idle;
     const live = isLive(s);
-    const line = live ? `${doingNow(s)} · ${dur(now() - s.phaseSince)}` : isStale(s) ? `Idle · last activity ${ago(idleFor(s))}`
-      : s.phase === 'done' ? `✓ Done ${ago(now() - s.phaseSince)}` : P.label;
+    const line = statusLine(s, live, 'Done');
     const cx = ctxInfo(s);
-    const sub = [esc(s.name), cx ? `<span class="cx-s" style="color:${cx.pct != null ? pctColor(cx.pct) : '#7fe9ff'}">${ctxText(cx)}</span>` : '',
+    const sub = [esc(s.app && s.app !== s.name ? `${s.app} · ${s.name}` : s.name), cx ? `<span class="cx-s" style="color:${cx.pct != null ? pctColor(cx.pct) : '#7fe9ff'}">${ctxText(cx)}</span>` : '',
       s.usage?.costUsd != null ? '$' + Number(s.usage.costUsd).toFixed(2) : '', `${s.toolCount} tools`].filter(Boolean).join(' · ');
-    const agents = (s.agents || []).filter((a) => !a.ended).slice(-3).map((a) =>
-      `<div class="agent"><i></i><span class="t">${esc(a.type)}</span><span class="d">${esc(a.desc)}</span></div>`).join('');
+    const run = (s.agents || []).filter((a) => !a.ended), cmds = (s.tasks || []).filter((t) => !t.ended);
+    const agents = run.slice(-3).map((a) =>
+      `<div class="agent"><i></i><span class="t">${esc(a.type)}</span><span class="d">${esc(a.desc)}</span></div>`).join('')
+      + (run.length > 3 ? `<div class="agent more">+${run.length - 3} more agent${run.length - 3 > 1 ? 's' : ''}</div>` : '')
+      + cmds.slice(-2).map((t) => `<div class="agent cmd"><i></i><span class="t">command</span><span class="d">${esc(t.label)}</span></div>`).join('');
     const shown = laneShown(s), pin = pinned.has(s.id);
     const tip = pin ? 'Lane pinned: click to let it hide again' : shown ? 'Click to keep its lane showing' : 'Lane hidden: click to show it';
     const cls = `sess ${live ? 'live' : 'idle'} ${isStale(s) ? 'stale' : ''} ${ALERT.includes(s.phase) ? 'hot' : ''} ${pin ? 'pinned' : ''}`;
@@ -436,12 +456,26 @@ function storeFeed(f) {
 /** One lane per chat and one per subagent, side by side, in a fixed order:
  *  chats in the order they started, each followed by its own subagents. Lanes not in use hide (see laneShown). */
 function activeLanes() {
-  const out = [];
+  const out = [], seen = new Set();
+  let shut = 0;
+  const add = (L) => {
+    if (seen.has(L.key)) return;   // one lane per chat / agent, however often it was started
+    seen.add(L.key);
+    const c = closed.get(L.key);
+    if (c != null) {
+      if (laneActivity(L.key, L.a) > c) { closed.delete(L.key); saveClosed(); }   // something new happened: it comes back
+      else { shut++; return; }
+    }
+    out.push(L);
+  };
   for (const s of snap?.sessions ?? []) {
     if (s.phase === 'ended' && now() - s.lastEvent > 30000) continue;
-    if (laneShown(s)) out.push({ key: s.id + '|main', s, a: null, live: isLive(s) });
-    for (const a of s.agents || []) if ((!a.ended && !isStale(s)) || now() - a.ended < AGENT_AFTER) out.push({ key: s.id + '|' + a.id, s, a, live: !a.ended });
+    if (laneShown(s)) add({ key: s.id + '|main', s, a: null, live: isLive(s) });
+    for (const a of s.agents || []) if (!a.ended || now() - a.ended < AGENT_AFTER) add({ key: s.id + '|' + a.id, s, a, live: !a.ended });
   }
+  // Forget closed lanes that would have gone anyway (finished long ago).
+  for (const k of [...closed.keys()]) if (!seen.has(k) && now() - closed.get(k) > 6 * 3600000) closed.delete(k);
+  activeLanes.closedCount = shut;
   return out;
 }
 
@@ -451,16 +485,18 @@ function laneHead(L) {
   const P = PHASE[s.phase] ?? PHASE.idle;
   const items = laneFeeds.get(L.key) || [];
   const rate = items.filter((f) => f.t > now() - 60000).length;
+  const x = `<button class="lx" data-close title="Close this lane. It comes back when this ${a ? 'agent' : 'chat'} does something new.">×</button>`;
   if (a) {
     const st = !a.ended ? `▶ ${a.last ? describe(a.last, a.lastDetail, '').text : 'Working'} · ${dur(now() - a.started)}`
-      : `✓ Finished ${dur(now() - a.ended)} ago · took ${dur(a.ended - a.started)}`;
-    return [`<i class="dot"></i><div class="ln"><small>SUBAGENT</small>${esc(a.type)}: ${esc(a.desc)}</div><div class="lp">${a.ended ? 'DONE' : 'RUNNING'}</div>`,
+      : `${a.endReason ? '■' : '✓'} ${endWords(a.endReason)} ${dur(now() - a.ended)} ago · ran ${dur(a.ended - a.started)}`;
+    const chip = !a.ended ? 'RUNNING' : !a.endReason ? 'DONE' : a.endReason === 'lost' ? 'NO SIGNAL' : a.endReason === 'failed' ? 'FAILED' : 'STOPPED';
+    return [`<i class="dot"></i><div class="ln"><small>SUBAGENT</small>${esc(a.type)}: ${esc(a.desc)}</div><div class="lp">${chip}</div>${x}`,
       `<span class="st">${esc(st)}</span><span class="in">in ${esc(chatName(s))} · ${a.tools} tools · ${rate}/m</span>`];
   }
-  const st = L.live ? `${doingNow(s)} · ${dur(now() - s.phaseSince)}` : isStale(s) ? `Idle · last activity ${ago(idleFor(s))}`
-    : s.phase === 'done' ? `✓ Finished ${dur(now() - s.phaseSince)} ago` : P.label;
-  return [`<i class="dot"></i><div class="ln" title="${esc(s.cwd)}">${esc(chatName(s))}</div><div class="lp">${esc(s.title)}</div>`,
-    `<span class="st">${esc(st)}</span><span class="in">${esc(s.name)} · ${s.toolCount} tools · ${rate}/m</span>`, ctxRow(s)];
+  const st = statusLine(s, L.live, 'Finished');
+  const where = s.app && s.app !== s.name ? `${s.app} · ${s.name}` : s.name;
+  return [`<i class="dot"></i><div class="ln" title="${esc(s.cwd)}">${esc(chatName(s))}</div><div class="lp">${esc(s.title)}</div>${x}`,
+    `<span class="st">${esc(st)}</span><span class="in">${esc(where)} · ${s.toolCount} tools · ${rate}/m</span>`, ctxRow(s)];
 }
 
 /** The newest line of a live panel is "now"; every other line is earlier. */
@@ -473,6 +509,8 @@ function renderLanes() {
   const grid = $('laneGrid'), row = $('liveGrid');
   const lanes = activeLanes();
   $('laneCount').textContent = lanes.length;
+  const nc = activeLanes.closedCount || 0;
+  setHTML($('closedLink'), nc ? ` · ${nc} closed · <b>show</b>` : '');
   // The feed column widens with each lane (see --rw in hud.css); past what fits, the row scrolls sideways.
   const n = Math.max(1, lanes.length);
   if (String(n) !== document.documentElement.style.getPropertyValue('--n')) {
@@ -494,7 +532,7 @@ function renderLanes() {
     }
     if (row.children[i] !== el) row.insertBefore(el, row.children[i] || null);
     const P = PHASE[L.s.phase] ?? PHASE.idle;
-    const c = L.a ? (L.a.ended ? '#4dff9e' : '#b48cff') : P.c;
+    const c = L.a ? (!L.a.ended ? '#b48cff' : L.a.endReason ? '#8aa4ad' : '#4dff9e') : P.c;
     if (el.style.getPropertyValue('--c') !== c) el.style.setProperty('--c', c);
     el.classList.toggle('live', L.live);
     el.classList.toggle('hot', !L.a && ['arming', 'control'].includes(L.s.phase));   // only screen takeover flashes
@@ -508,7 +546,7 @@ function renderLanes() {
     let none = row.querySelector('.lane-none');
     if (!none) { none = document.createElement('section'); none.className = 'panel lane lane-none'; row.appendChild(none); }
     setHTML(none, `<div class="lane-empty">${(snap?.sessions ?? []).length
-      ? 'Nothing running right now. A lane appears as soon as a chat starts working, and tucks itself away after 30 minutes without activity.<br><br>Click a session on the left to bring its lane back.'
+      ? `Nothing running right now. A lane appears as soon as a chat starts working, and tucks itself away after 30 minutes without activity.<br><br>Click a session on the left to bring its lane back.${activeLanes.closedCount ? ' Lanes you closed come back with <b>show</b> above.' : ''}`
       : 'Each chat and subagent gets its own live lane here while it runs.'}</div>`);
   }
 }
@@ -657,8 +695,8 @@ function drawLanes() {
 }
 
 function renderLegend() {
-  const keys = ['thinking', 'working', 'observing', 'browsing', 'operating', 'arming', 'control', 'waiting', 'done'];
-  $('legend').innerHTML = keys.map((k) => `<span><i style="background:${PHASE[k].c}"></i>${k.toUpperCase()}</span>`).join('');
+  const keys = ['thinking', 'working', 'agents', 'observing', 'browsing', 'operating', 'arming', 'control', 'waiting', 'done'];
+  $('legend').innerHTML = keys.map((k) => `<span><i style="background:${PHASE[k].c}"></i>${k === 'agents' ? 'HELPERS' : k.toUpperCase()}</span>`).join('');
 }
 
 function renderMix() {
@@ -718,9 +756,9 @@ function renderTop() {
   target.set(P.c);
   targetEnergy = P.e;
   $('topTitle').textContent = snap?.title ?? 'STANDBY';
-  $('roTitle').textContent = snap?.title ?? 'STANDBY';
+  $('roTitle').textContent = ph === 'agents' ? 'RUNNING' : snap?.title ?? 'STANDBY';   // the counts are in the line below
   const live = (snap?.sessions ?? []).filter((s) => s.phase !== 'ended' && !isHidden(s));   // idle 30+ min or empty chats don't count
-  const nAgents = live.reduce((a, s) => a + (s.agents || []).filter((x) => !x.ended).length, 0);
+  const nAgents = (snap?.sessions ?? []).filter((s) => s.phase !== 'ended').reduce((a, s) => a + (s.agents || []).filter((x) => !x.ended).length, 0);
   setStat('sess', live.length, 'SESSION', 'SESSIONS');
   setStat('agent', nAgents, 'SUBAGENT', 'SUBAGENTS');
   setStat('ev', snap?.events ?? 0, 'EVENT', 'EVENTS');
@@ -731,6 +769,7 @@ function renderTop() {
   else if (snap?.control?.active) { sub = snap.control.executing ? `${snap.control.label} · ${snap.control.detail}` : 'Holding the screen between actions'; meta = snap.control.session; }
   else if (lead) {
     if (lead.phase === 'waiting') sub = lead.waitReason || 'Waiting for your response';
+    else if (lead.phase === 'agents') sub = `Reply finished; still running ${lead.waitingOn}`;
     else if (lead.narration && now() - lead.narrationAt < 90000 && lead.narrationAt >= (lead.lastPromptAt || 0)) sub = lead.narration;
     else if (lead.tool) sub = describe(lead.tool, lead.detail, lead.kind).text;
     else if (lead.phase === 'done' && lead.lastMessage) sub = lead.lastMessage;
@@ -750,7 +789,7 @@ function setStat(id, n, one, many) {
   $(id + 'Lbl').textContent = n === 1 ? one : many;
   $(id + 'Count').parentElement.classList.toggle('zero', n === 0);
 }
-const rank = (p) => ({ arming: 12, control: 11, waiting: 10, operating: 9, browsing: 8, working: 7, observing: 7, compacting: 6, thinking: 5, error: 4, done: 3, idle: 2, ended: 1 }[p] ?? 0);
+const rank = (p) => ({ arming: 12, control: 11, waiting: 10, operating: 9, browsing: 8, working: 7, observing: 7, compacting: 6, agents: 6, thinking: 5, error: 4, done: 3, idle: 2, ended: 1 }[p] ?? 0);
 
 const VLABEL = { screen: 'SCREEN', needs: 'NEEDS YOU', done: 'DONE', summary: 'SUMMARY', errors: 'ERRORS', agents: 'SUBAGENTS' };
 const VNICE = (v) => ({ bm_george: 'George (UK)', bm_lewis: 'Lewis (UK)', bm_fable: 'Fable (UK)', bm_daniel: 'Daniel (UK)', bf_emma: 'Emma (UK)', bf_isabella: 'Isabella (UK)', bf_alice: 'Alice (UK)', bf_lily: 'Lily (UK)' }[v] || v);
@@ -789,9 +828,16 @@ $('sessions').addEventListener('click', (e) => {
   if (e.target.closest('[data-more]')) { showIdle = !showIdle; renderSessions(); return; }
   const c = e.target.closest('[data-sid]'); if (!c) return;
   const id = c.dataset.sid;
-  if (pinned.has(id)) pinned.delete(id); else pinned.add(id);
+  if (pinned.has(id)) pinned.delete(id); else { pinned.add(id); closed.delete(id + '|main'); saveClosed(); }
   renderSessions(); renderLanes();
 });
+$('liveGrid').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-close]'); if (!b) return;
+  const lane = b.closest('.lane'); if (!lane) return;
+  closed.set(lane.dataset.key, now()); saveClosed();
+  lane.remove(); renderLanes();
+});
+$('closedLink').addEventListener('click', () => { closed.clear(); saveClosed(); renderLanes(); });
 document.addEventListener('change', (e) => { const s = e.target.closest('[data-set]'); if (s) post(s.dataset.set, s.checked); });
 
 function connect() {
