@@ -9,6 +9,7 @@ ROOT=$(pwd)
 LOGIN=0; VOICE=1
 for a in "$@"; do case "$a" in --login) LOGIN=1;; --no-voice) VOICE=0;; esac; done
 command -v swift >/dev/null || { echo "Needs the Swift toolchain: run  xcode-select --install  then try again."; exit 1; }
+scripts/make-signing-cert.sh || echo "No signing certificate: Accessibility will need granting again after each update."
 scripts/build-app.sh
 mkdir -p ~/Applications ~/.claude/agent-hud
 pkill -x AgentHUD 2>/dev/null || true

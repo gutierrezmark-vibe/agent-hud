@@ -6,14 +6,14 @@ import Foundation
 
 enum Phase: String {
     /// `agents`: the chat's own reply has finished, but subagents or background commands it started are still running.
-    case idle, thinking, working, observing, browsing, operating, arming, control, waiting, compacting, agents, done, error, ended
+    case idle, thinking, working, observing, browsing, chrome, operating, arming, control, waiting, compacting, agents, done, error, ended
 
     var priority: Int {
         switch self {
         case .arming: return 12
         case .control: return 11
         case .waiting: return 10
-        case .operating: return 9
+        case .operating, .chrome: return 9
         case .browsing: return 8
         case .working, .observing: return 7
         case .compacting, .agents: return 6
@@ -32,6 +32,7 @@ enum Phase: String {
         case .working: return "WORKING"
         case .observing: return "WATCHING SCREEN"
         case .browsing: return "BROWSING"
+        case .chrome: return "USING CHROME"
         case .operating: return "OPERATING APP"
         case .arming: return "TAKING CONTROL"
         case .control: return "IN CONTROL"
@@ -46,7 +47,7 @@ enum Phase: String {
 }
 
 enum ToolKind: String {
-    case takeover, appControl, observe, release, access, browser, agent, ask, plan, shell, edit, read, search, web, skill, mcp, other
+    case takeover, appControl, observe, release, access, browser, chrome, agent, ask, plan, shell, edit, read, search, web, skill, mcp, other
 
     static let cu = "mcp__computer-use__"
 
@@ -66,7 +67,8 @@ enum ToolKind: String {
                 return .takeover
             }
         }
-        if name.hasPrefix("mcp__claude-in-chrome__") || name.hasPrefix("mcp__Claude_Browser__") { return .browser }
+        if name.hasPrefix(chromePrefix) { return chromeKind(name, [:]) }
+        if name.hasPrefix("mcp__Claude_Browser__") { return .browser }
         switch name {
         case "Bash", "BashOutput", "KillShell", "Monitor", "PowerShell", "TaskStop": return .shell
         case "Edit", "Write", "MultiEdit", "NotebookEdit": return .edit
@@ -87,6 +89,7 @@ enum ToolKind: String {
         case .appControl: return .operating
         case .observe: return .observing
         case .browser: return .browsing
+        case .chrome: return .chrome
         case .ask, .access, .plan: return .waiting
         default: return .working
         }
@@ -97,6 +100,7 @@ enum ToolKind: String {
     /// Like classify(_:), but also looks inside shell commands: Brio has no computer-use tools, it drives the screen with
     /// scripts (safari-control, screencapture, osascript). Returns the kind and a short note on what the command does.
     static func classify(_ name: String, input: [String: Any]) -> (kind: ToolKind, note: String) {
+        if name.hasPrefix(chromePrefix) { return (chromeKind(name, input), "") }
         let k = classify(name)
         guard k == .shell, name == "Bash" || name == "PowerShell", let cmd = input["command"] as? String,
               let hit = screenCommand(cmd) else { return (k, "") }
@@ -358,6 +362,12 @@ struct Settings {
     var toasts: Bool { get { d.object(forKey: "toasts") as? Bool ?? true } set { d.set(newValue, forKey: "toasts") } }
     /// Seconds after Claude's last screen action that we still treat the screen as Claude's.
     var holdSeconds: Double { get { d.object(forKey: "holdSeconds") as? Double ?? 20 } set { d.set(newValue, forKey: "holdSeconds") } }
+    /// Watch Chrome for the Claude in Chrome extension driving it (needs Accessibility access).
+    var chromeWatch: Bool { get { d.object(forKey: "chromeWatch") as? Bool ?? true } set { d.set(newValue, forKey: "chromeWatch") } }
+    /// Heads-up before the first Chrome action of a stint runs (seconds, 0 = none).
+    var chromeLead: Double { get { d.object(forKey: "chromeLead") as? Double ?? 1.5 } set { d.set(newValue, forKey: "chromeLead") } }
+    /// Seconds after Claude's last Chrome action that Chrome still counts as Claude's.
+    var chromeHold: Double { get { d.object(forKey: "chromeHold") as? Double ?? 15 } set { d.set(newValue, forKey: "chromeHold") } }
 }
 
 struct FeedItem {
@@ -503,6 +513,14 @@ final class Monitor {
     private(set) var feed: [FeedItem] = []
     private(set) var gates: [Gate] = []
     private(set) var control = ControlState()
+    /// Claude acting in the person's Chrome (see Chrome.swift).
+    var chrome = ChromeState()
+    /// The extension's "started debugging this browser" bar is showing.
+    var chromeBar = false
+    /// The Claude side panel as last read (see ChromeBar.read).
+    var chromePanel = ChromeReading()
+    /// Last time a Claude Code chat used a Claude in Chrome tool.
+    var lastHookChrome = Date.distantPast
     private var gateSeq = 0
     private var changePending = false
     private var timer: Timer?
@@ -516,7 +534,7 @@ final class Monitor {
     var onFeed: ((FeedItem) -> Void)?
     /// (text, category, priority) for the voice.
     var onSpeak: ((String, String, Voice.Priority) -> Void)?
-    private func speak(_ t: String, _ cat: String, _ p: Voice.Priority = .normal) { if replay == nil { onSpeak?(t, cat, p) } }
+    func speak(_ t: String, _ cat: String, _ p: Voice.Priority = .normal) { if replay == nil { onSpeak?(t, cat, p) } }
 
     private var tailTimer: Timer?
 
@@ -619,6 +637,7 @@ final class Monitor {
 
         case "SessionEnd":
             if control.sessionId == sid { endControl() }
+            if chrome.sessionId == sid { chrome.inflight = 0 }
             s.inflight.removeAll()
             s.endAll("chat closed")
             s.setPhase(.ended)
@@ -627,6 +646,7 @@ final class Monitor {
 
         case "UserPromptSubmit":
             if control.sessionId == sid { endControl() }
+            if chrome.sessionId == sid { chrome.inflight = 0 }
             s.inflight.removeAll()
             let said = promptText(j["prompt"] as? String ?? "")
             s.lastPrompt = oneLine(said.isEmpty ? (j["prompt"] as? String ?? "") : said, 400)
@@ -668,6 +688,7 @@ final class Monitor {
 
         case "Stop":
             if control.sessionId == sid { endControl() }
+            if chrome.sessionId == sid { chrome.inflight = 0 }
             s.inflight.removeAll()
             s.lastMessage = oneLine(j["last_assistant_message"] as? String ?? "", 280)
             s.waitReason = ""
@@ -686,6 +707,7 @@ final class Monitor {
 
         case "StopFailure":
             if control.sessionId == sid { endControl() }
+            if chrome.sessionId == sid { chrome.inflight = 0 }
             s.inflight.removeAll()
             s.errorCount += 1
             let err = j["error"] as? String ?? (j["error_type"] as? String ?? "API error")
@@ -779,7 +801,7 @@ final class Monitor {
             s.recompute()
         }
         // Subagents that drive the screen still own the screen.
-        if agentId != nil, kind == .takeover || kind == .appControl || kind == .ask || kind == .access {
+        if agentId != nil, kind == .takeover || kind == .appControl || kind == .chrome || kind == .ask || kind == .access {
             s.inflight[tuid] = Inflight(label: label, detail: detail, kind: kind, start: Date())
             s.recompute()
         }
@@ -788,7 +810,9 @@ final class Monitor {
         if kind == .ask { speak("\(spoken(s.name)) has a question for you.", "needs") }
         push(s, agentId.flatMap { s.agents[$0]?.type }, "TOOL", kind.rawValue, label, detail, agentId: agentId)
 
+        if tool.hasPrefix(ToolKind.chromePrefix) { lastHookChrome = Date() }
         if kind == .takeover { return gateOrProceed(s, tuid: tuid, label: label, detail: detail, respond: respond) }
+        if kind == .chrome { return chromeAction(s, label, detail, respond: respond) }
         return false
     }
 
@@ -844,7 +868,8 @@ final class Monitor {
             control.lastPost = Date()
         }
         if kind == .release, control.active { endControl() }
-        if s.phase == .waiting || s.phase == .arming || !s.inflight.isEmpty || [.working, .observing, .browsing, .operating, .control].contains(s.phase) {
+        if kind == .chrome { chromeActionDone() }
+        if s.phase == .waiting || s.phase == .arming || !s.inflight.isEmpty || [.working, .observing, .browsing, .chrome, .operating, .control].contains(s.phase) {
             s.waitReason = ""
             if s.phase == .waiting && s.inflight.isEmpty { s.setPhase(.thinking) }
             s.recompute()
@@ -1037,6 +1062,8 @@ final class Monitor {
             }
             dirty = true
         }
+        if chromeTick(now) { dirty = true }
+        if chrome.active || chrome.returnedAt.map({ now.timeIntervalSince($0) < 3 }) == true { dirty = true }
         for (id, s) in sessions {
             if let e = s.endedAt, now.timeIntervalSince(e) > 90 { sessions.removeValue(forKey: id); dirty = true; continue }
             // Sessions that vanished without a SessionEnd (app quit, crash) age out after 3 h of silence.
@@ -1045,7 +1072,7 @@ final class Monitor {
             // so give up on them once the session has been silent for 90 s; other tools (long builds) get 15 min.
             let silent = now.timeIntervalSince(s.lastEvent)
             let stale = s.inflight.filter {
-                [.takeover, .appControl, .observe, .browser].contains($0.value.kind) ? silent > 90 : now.timeIntervalSince($0.value.start) > 900
+                [.takeover, .appControl, .observe, .browser, .chrome].contains($0.value.kind) ? silent > 90 : now.timeIntervalSince($0.value.start) > 900
             }
             if !stale.isEmpty { stale.keys.forEach { s.inflight.removeValue(forKey: $0) }; s.recompute(); dirty = true }
         }
@@ -1140,6 +1167,13 @@ final class Monitor {
             if let k = str("key") ?? str("keys") { bits.append(k) }
             if let c = i["coordinate"] as? [Any], c.count == 2 { bits.append("@\(c[0]),\(c[1])") }
             return bits.isEmpty ? action : oneLine(bits.joined(separator: " "))
+        }
+        if tool.hasPrefix(ToolKind.chromePrefix) {
+            if let v = str("action_summary") { return oneLine(v) }
+            if let acts = i["actions"] as? [[String: Any]] {
+                let sums = acts.compactMap { ($0["input"] as? [String: Any])?["action_summary"] as? String }
+                return "\(acts.count) steps" + (sums.isEmpty ? "" : ": " + oneLine(sums.prefix(3).joined(separator: "; "), 80))
+            }
         }
         for k in ["url", "action", "query", "text", "name", "path", "title"] { if let v = str(k) { return oneLine(v) } }
         return ""
@@ -1273,9 +1307,11 @@ final class Monitor {
                         "session": control.sessionId.flatMap { sessions[$0]?.name } ?? "",
                         "returnedAt": control.returnedAt.map(ms) ?? 0, "hold": settings.holdSeconds],
             "gate": gate,
+            "chrome": chromeSnapshot,
             "limits": limits, "limitsAt": limitsAt.map(ms) ?? 0,
             "settings": ["gate": settings.gateEnabled, "countdown": settings.countdown, "sounds": settings.sounds,
-                         "overlay": settings.overlay, "toasts": settings.toasts, "pinned": settings.pinned],
+                         "overlay": settings.overlay, "toasts": settings.toasts, "pinned": settings.pinned,
+                         "chromeWatch": settings.chromeWatch, "chromeLead": settings.chromeLead],
             "sessions": sess,
         ]
     }

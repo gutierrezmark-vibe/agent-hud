@@ -239,6 +239,7 @@ body.reactor-off #gl { visibility: hidden; }
 .screen[data-state="busy"] #gateActions { display: flex; }
 .screen[data-state="control"] { --c: var(--red); }
 .screen[data-state="returned"] { --c: var(--green); }
+.screen[data-state="chrome"] { --c: #9e73ff; }
 .screen[data-state="off"] { --c: #6f8a94; }
 .screen .ph span { color: var(--c); }
 .btn { font: 600 12px/1 var(--cond); letter-spacing: 2px; padding: 7px 14px 5px; color: var(--cyan); background: rgba(77,232,255,.1);

@@ -36,6 +36,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         if !CommandLine.arguments.contains("--background") { showHUD() }
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.streams.forEach { $0.sendComment() } }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.sweepToasts() }
+        monitor.startChromeWatch()
+        // Watching the Claude in Chrome side panel needs Accessibility: ask once; the menu can ask again.
+        if monitor.settings.chromeWatch, !ChromeBar.trusted, !UserDefaults.standard.bool(forKey: "askedAccessibility") {
+            UserDefaults.standard.set(true, forKey: "askedAccessibility")
+            ChromeBar.askForAccess()
+        }
         refresh()
     }
 
@@ -120,6 +126,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
             }
         case "voiceTest": voice.sayNow("Agent HUD online. All systems nominal.", .urgent)
         case "hold": if let v = value as? Double { monitor.settings.holdSeconds = min(120, max(5, v)) }
+        case "chromeWatch": monitor.settings.chromeWatch = (value as? Bool) ?? !monitor.settings.chromeWatch
+            if monitor.settings.chromeWatch, !ChromeBar.trusted { ChromeBar.askForAccess() }
+        case "chromeLead": if let v = value as? Double { monitor.settings.chromeLead = min(5, max(0, v)) }
+        case "chromeAccess": ChromeBar.askForAccess()
+        case "chromeRelease": monitor.endChrome()
         default: break
         }
         refresh()
@@ -165,6 +176,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         m.controlQuiet = Date().timeIntervalSince(c.lastActivity)
         m.holdSeconds = monitor.settings.holdSeconds
         if on, let r = c.returnedAt, Date().timeIntervalSince(r) < 3 { if m.returnedAt != r { m.returnedAt = r } }
+        let ch = monitor.chrome
+        m.chromeActive = ch.active && on
+        m.chromeArming = ch.armingUntil.map { $0 > Date() } ?? false
+        m.chromeTitle = monitor.chromeTitle
+        m.chromeExecuting = ch.inflight > 0 || ch.sessionId == Monitor.chromeSid
+        m.chromeLabel = ch.detail.isEmpty ? ch.label : ch.detail
+        m.chromeSource = ch.sessionId == Monitor.chromeSid ? "side panel" : (ch.sessionId.flatMap { monitor.sessions[$0]?.name } ?? "")
+        if on, let r = ch.returnedAt, Date().timeIntervalSince(r) < 3 { if m.chromeReturnedAt != r { m.chromeReturnedAt = r } }
 
         // Toasts: one per session that needs you; short-lived ones for finished/failed turns.
         var toasts: [Toast] = []
@@ -191,7 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
     }
 
     func sweepToasts() {
-        if !overlay.model.toasts.isEmpty || overlay.model.returnedAt != nil { updateOverlay() }
+        if !overlay.model.toasts.isEmpty || overlay.model.returnedAt != nil || overlay.model.chromeReturnedAt != nil || overlay.model.chromeActive { updateOverlay() }
     }
 
     // MARK: menu bar
@@ -232,6 +251,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         menu.addItem(item("Voice" + (voice.engine == "kokoro" ? " (Kokoro)" : voice.engine == "starting" ? " (starting…)" : " (system)"), #selector(toggleVoice), on: voice.enabled))
         if monitor.control.active { menu.addItem(item("Mark Screen as Mine Again", #selector(releaseControl))) }
         menu.addItem(.separator())
+        menu.addItem(item("Watch Claude in Chrome", #selector(toggleChromeWatch), on: s.chromeWatch))
+        if s.chromeWatch && !ChromeBar.trusted {
+            menu.addItem(item("   Allow Accessibility (to see the Chrome side panel)…", #selector(askChromeAccess)))
+        }
+        menu.addItem(item("Pause Before Claude Starts Using Chrome", #selector(toggleChromeLead), on: s.chromeLead > 0))
+        if monitor.chrome.active { menu.addItem(item("Mark Chrome as Mine Again", #selector(releaseChrome))) }
+        menu.addItem(.separator())
         menu.addItem(item("Quit AgentHUD", #selector(quit), key: "q"))
     }
 
@@ -250,6 +276,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
     @objc func toggleSounds() { control("sounds", nil) }
     @objc func togglePinned() { control("pinned", nil) }
     @objc func toggleVoice() { control("voice", nil) }
+    @objc func toggleChromeWatch() { control("chromeWatch", nil) }
+    @objc func askChromeAccess() { control("chromeAccess", nil) }
+    @objc func toggleChromeLead() { control("chromeLead", monitor.settings.chromeLead > 0 ? 0.0 : 1.5) }
+    @objc func releaseChrome() { control("chromeRelease", nil) }
 
     /// Floating level keeps the HUD above normal windows; it also follows you across Spaces and full-screen apps.
     func applyPinned() {
@@ -272,6 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         case .control: color = .systemRed
         case .waiting: color = .systemPink
         case .operating, .browsing: color = .systemPurple
+        case .chrome: color = .systemIndigo
         case .working, .observing: color = .systemYellow
         case .agents: color = .systemPurple
         case .thinking, .compacting: color = .systemCyan

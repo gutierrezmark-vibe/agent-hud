@@ -29,6 +29,12 @@ enum OverlaySnapshot {
             d.returnedAt = Date()
             d.toasts = [Toast(id: "b", kind: "done", title: "TASK COMPLETE · STEPBOARD", body: "Exported board.svg at 96 px/in and confirmed the outline in Fusion.", expires: nil)]
             write(OverlayRootView(m: d, showsBanners: true), "4-returned", size)
+            let e = OverlayModel()
+            e.chromeActive = true; e.chromeArming = true; e.chromeLabel = "Opens the Filters menu"; e.chromeSource = "ebay-auction"
+            write(OverlayRootView(m: e, showsBanners: true), "5-chrome-arming", size)
+            let f = OverlayModel()
+            f.chromeActive = true; f.chromeExecuting = true; f.chromeLabel = "driving your browser"; f.chromeSource = "side panel"
+            write(OverlayRootView(m: f, showsBanners: true), "6-chrome", size)
         }
     }
 }

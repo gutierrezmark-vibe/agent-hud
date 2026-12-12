@@ -11,6 +11,7 @@ const PHASE = {
   working:    { c: '#ffb02e', e: 0.85, label: 'Running tools' },
   observing:  { c: '#7cf3ff', e: 0.7,  label: 'Looking at the screen' },
   browsing:   { c: '#b48cff', e: 0.8,  label: 'Driving the browser' },
+  chrome:     { c: '#9e73ff', e: 1.1,  label: 'Using your Chrome' },
   operating:  { c: '#c77dff', e: 0.9,  label: 'Operating an app in the background' },
   arming:     { c: '#ff8a1f', e: 2.2,  label: 'Requesting the screen' },
   control:    { c: '#ff3b30', e: 1.5,  label: 'Controlling your mouse & keyboard' },
@@ -23,13 +24,13 @@ const PHASE = {
 };
 const KIND = {
   takeover: '#ff3b30', appControl: '#c77dff', observe: '#7cf3ff', release: '#4dff9e', access: '#ff4fd8',
-  browser: '#b48cff', agent: '#9d7bff', ask: '#ff4fd8', plan: '#ff4fd8', shell: '#ffb02e', edit: '#ffd166',
+  browser: '#b48cff', chrome: '#9e73ff', agent: '#9d7bff', ask: '#ff4fd8', plan: '#ff4fd8', shell: '#ffb02e', edit: '#ffd166',
   read: '#8ecae6', search: '#4de8ff', web: '#4cc9f0', skill: '#a0ff6b', mcp: '#2ee6c5', other: '#8aa4ad',
 };
 const EVC = {
   PROMPT: '#ffffff', DONE: '#4dff9e', ASK: '#ff4fd8', NOTE: '#ff4fd8', ARMING: '#ff8a1f', CONTROL: '#ff3b30',
   RELEASED: '#4dff9e', BLOCKED: '#ff3b30', FAIL: '#ff3b30', DENIED: '#ff3b30', 'AGENT+': '#b48cff', 'AGENT✓': '#4dff9e',
-  START: '#4de8ff', END: '#56707a', COMPACT: '#6aa8ff', EVENT: '#8aa4ad', 'TASK+': '#ffb02e', 'TASK✓': '#4dff9e',
+  CHROME: '#9e73ff', 'CHROME✓': '#4dff9e', START: '#4de8ff', END: '#56707a', COMPACT: '#6aa8ff', EVENT: '#8aa4ad', 'TASK+': '#ffb02e', 'TASK✓': '#4dff9e',
 };
 
 // ───────────────────────── state ─────────────────────────
@@ -310,7 +311,7 @@ function sizeCanvas(c) {
   c.height = Math.max(1, r.height * devicePixelRatio);
 }
 
-const ACTIVE = new Set(['thinking', 'working', 'observing', 'browsing', 'operating', 'arming', 'control', 'waiting', 'compacting', 'agents']);
+const ACTIVE = new Set(['thinking', 'working', 'observing', 'browsing', 'chrome', 'operating', 'arming', 'control', 'waiting', 'compacting', 'agents']);
 const IDLE_AFTER = 30 * 60000;   // a chat with no activity for 30 minutes is history: its lane and card are hidden
 const AGENT_AFTER = 120000;      // a finished subagent's lane goes 2 minutes after it finishes
 /** Lanes you closed with ×: key -> time closed. A closed lane stays hidden until that chat or agent does something new. */
@@ -695,7 +696,7 @@ function drawLanes() {
 }
 
 function renderLegend() {
-  const keys = ['thinking', 'working', 'agents', 'observing', 'browsing', 'operating', 'arming', 'control', 'waiting', 'done'];
+  const keys = ['thinking', 'working', 'agents', 'observing', 'browsing', 'chrome', 'operating', 'arming', 'control', 'waiting', 'done'];
   $('legend').innerHTML = keys.map((k) => `<span><i style="background:${PHASE[k].c}"></i>${k === 'agents' ? 'HELPERS' : k.toUpperCase()}</span>`).join('');
 }
 
@@ -726,6 +727,11 @@ function renderScreen() {
     const quiet = now() - ctl.lastActivity;
     title = ctl.executing ? 'CLAUDE HAS THE SCREEN' : 'CLAUDE HOLDING SCREEN';
     detail = ctl.executing ? `${ctl.session} · ${ctl.detail || ctl.label}` : `Between actions · hands off for ${Math.max(0, Math.ceil(ctl.hold - quiet / 1000))}s more`;
+  } else if (snap?.chrome?.active) {
+    const ch = snap.chrome;
+    state = ch.arming ? 'arming' : 'chrome';
+    title = ch.title || (ch.arming ? 'ABOUT TO USE CHROME' : 'CLAUDE IS USING CHROME');
+    detail = `${ch.extension ? 'Claude in Chrome side panel' : ch.session}${ch.detail || ch.label ? ' · ' + (ch.detail || ch.label) : ''} · your mouse is free`;
   } else if (ctl.returnedAt && now() - ctl.returnedAt < 60000) {
     state = 'returned'; title = 'SCREEN IS YOURS'; detail = `Claude released control ${dur(now() - ctl.returnedAt)} ago.`;
   }
@@ -767,6 +773,7 @@ function renderTop() {
   let sub = P.label, meta = '';
   if (snap?.gate) { sub = `Hands off — ${snap.gate.label}${snap.gate.detail ? ' · ' + snap.gate.detail : ''}`; meta = snap.gate.session; }
   else if (snap?.control?.active) { sub = snap.control.executing ? `${snap.control.label} · ${snap.control.detail}` : 'Holding the screen between actions'; meta = snap.control.session; }
+  else if (snap?.chrome?.active) { sub = `Using Chrome${snap.chrome.detail ? ' · ' + snap.chrome.detail : ''}`; meta = snap.chrome.extension ? 'CLAUDE IN CHROME' : snap.chrome.session.toUpperCase(); }
   else if (lead) {
     if (lead.phase === 'waiting') sub = lead.waitReason || 'Waiting for your response';
     else if (lead.phase === 'agents') sub = `Reply finished; still running ${lead.waitingOn}`;
@@ -789,7 +796,7 @@ function setStat(id, n, one, many) {
   $(id + 'Lbl').textContent = n === 1 ? one : many;
   $(id + 'Count').parentElement.classList.toggle('zero', n === 0);
 }
-const rank = (p) => ({ arming: 12, control: 11, waiting: 10, operating: 9, browsing: 8, working: 7, observing: 7, compacting: 6, agents: 6, thinking: 5, error: 4, done: 3, idle: 2, ended: 1 }[p] ?? 0);
+const rank = (p) => ({ arming: 12, control: 11, waiting: 10, operating: 9, chrome: 9, browsing: 8, working: 7, observing: 7, compacting: 6, agents: 6, thinking: 5, error: 4, done: 3, idle: 2, ended: 1 }[p] ?? 0);
 
 const VLABEL = { screen: 'SCREEN', needs: 'NEEDS YOU', done: 'DONE', summary: 'SUMMARY', errors: 'ERRORS', agents: 'SUBAGENTS' };
 const VNICE = (v) => ({ bm_george: 'George (UK)', bm_lewis: 'Lewis (UK)', bm_fable: 'Fable (UK)', bm_daniel: 'Daniel (UK)', bf_emma: 'Emma (UK)', bf_isabella: 'Isabella (UK)', bf_alice: 'Alice (UK)', bf_lily: 'Lily (UK)' }[v] || v);

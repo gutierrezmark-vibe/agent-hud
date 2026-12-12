@@ -55,6 +55,23 @@ Brio drives the screen with scripts rather than Claude Code's computer-use tools
 If an action never reports back (you pressed Esc, say), the screen is released after 60 s.
 The overlay is excluded from screen capture, so Claude's screenshots don't see it.
 
+## Claude in Chrome
+Claude acting in your real Chrome gets its own warning: a violet screen edge, a **CLAUDE IS USING CHROME** pill,
+a spoken heads-up, and **CHROME IS YOURS** when it lets go. There is no countdown, because Chrome actions go to
+the tab through the extension and don't move your mouse.
+- **From Claude Code** (the `mcp__claude-in-chrome__*` tools): seen through hooks before each action. The first
+  action of a stint waits 1.5 s while the pill says **ABOUT TO USE CHROME**. Screenshots and page reads only show as browsing.
+  The stint ends when Claude's reply ends, or 15 s after the last Chrome action.
+- **From the extension's side panel**: it sends no hooks, so AgentHUD reads the panel through **Accessibility**
+  (System Settings › Privacy & Security › Accessibility; the menu has *Allow Accessibility…*). When you send it a task
+  the panel shows "Claude is responding": **CLAUDE IN CHROME IS STARTING** (a second or two before its first action).
+  While a tool runs: **CLAUDE IS USING CHROME**. "Claude finished the response": **CHROME IS YOURS** right away.
+  It appears as a "Claude in Chrome" lane. If the panel can't be read, Chrome's "“Claude” started debugging this
+  browser" bar is used instead (it lingers ~25 s after the last action).
+  The install script creates a local signing certificate (`scripts/make-signing-cert.sh`, kept in its own keychain) so
+  this permission survives updates; without it, each rebuild needs AgentHUD removed (–) and added (+) again in that list.
+Menu: *Watch Claude in Chrome*, *Pause Before Claude Starts Using Chrome*, *Mark Chrome as Mine Again*.
+
 ## Controls
 - **Menu bar:** the ◆ shows the global state. Its menu opens the HUD (also at http://127.0.0.1:47823) and toggles the guard, countdown, edge glow, pop-ups, sounds, voice and always-on-top.
 - **HUD window:** drag it by its top bar. **Window → Always on Top** is ⇧⌘T.

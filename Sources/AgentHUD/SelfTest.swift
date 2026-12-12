@@ -167,6 +167,69 @@ enum SelfTest {
         m.scanEnchante()
         check(e?.phase == .done, "Enchanté quit mid-reply: not left running")
 
+        // 11. Claude in Chrome: Claude Code's Chrome tools, and the extension's own side panel (debugging bar).
+        let cc = ToolKind.chromePrefix
+        check(ToolKind.classify(cc + "computer", input: ["action": "left_click"]).kind == .chrome, "Chrome click = using Chrome")
+        check(ToolKind.classify(cc + "computer", input: ["action": "screenshot"]).kind == .browser, "Chrome screenshot = only browsing")
+        check(ToolKind.classify(cc + "read_page", input: [:]).kind == .browser, "Chrome read_page = only browsing")
+        check(ToolKind.classify(cc + "browser_batch", input: ["actions": [["name": "computer", "input": ["action": "screenshot"]]]]).kind == .browser,
+              "Chrome batch of screenshots = only browsing")
+        check(ToolKind.classify(cc + "browser_batch", input: ["actions": [["name": "computer", "input": ["action": "type", "text": "hi"]]]]).kind == .chrome,
+              "Chrome batch that types = using Chrome")
+        check(ToolKind.classify("mcp__Claude_Browser__computer", input: ["action": "left_click"]).kind == .browser, "built-in browser pane stays browsing")
+        check(ChromeBar.matches("\u{201C}Claude\u{201D} started debugging this browser"), "debugging bar text recognised")
+        var first: String?
+        ev(m, "UserPromptSubmit", "chat-4", ["prompt": "list it on ebay"])
+        m.ingest(["hook_event_name": "PreToolUse", "session_id": "chat-4", "cwd": "/Users/test/p", "tool_name": cc + "computer", "tool_use_id": "c1",
+                  "tool_input": ["action": "left_click", "action_summary": "Opens the Filters menu"]]) { first = $0 }
+        let c4 = m.sessions["chat-4"]!
+        check(m.chrome.active && m.chrome.sessionId == "chat-4", "Chrome stint starts on the first Chrome action")
+        check(c4.phase == .chrome && m.globalPhase == .chrome, "chat shows USING CHROME")
+        check(m.chrome.detail == "Opens the Filters menu", "Chrome action described by its summary")
+        check(m.settings.chromeLead > 0 ? first == nil : first == "", "first Chrome action of a stint is held for the heads-up")
+        ev(m, "PostToolUse", "chat-4", ["tool_name": cc + "computer", "tool_use_id": "c1", "tool_input": ["action": "left_click"]])
+        var second: String?
+        m.ingest(["hook_event_name": "PreToolUse", "session_id": "chat-4", "cwd": "/Users/test/p", "tool_name": cc + "navigate", "tool_use_id": "c2",
+                  "tool_input": ["url": "https://example.com"]]) { second = $0 }
+        check(second == "", "later Chrome actions in the stint run at once")
+        ev(m, "PostToolUse", "chat-4", ["tool_name": cc + "navigate", "tool_use_id": "c2", "tool_input": [:]])
+        ev(m, "Stop", "chat-4", ["last_assistant_message": "Listed."])
+        _ = m.chromeTick(Date())
+        check(!m.chrome.active, "Claude Code reply finished = Chrome free at once")
+        m.chromeBar = true
+        _ = m.chromeTick(Date())
+        check(m.sessions[Monitor.chromeSid] == nil, "debugging bar from Claude Code's own Chrome use is not the side panel")
+        var third: String?
+        m.ingest(["hook_event_name": "PreToolUse", "session_id": "chat-4", "cwd": "/Users/test/p", "tool_name": cc + "form_input", "tool_use_id": "c3",
+                  "tool_input": ["value": "x"]]) { third = $0 }
+        ev(m, "PostToolUse", "chat-4", ["tool_name": cc + "form_input", "tool_use_id": "c3", "tool_input": [:]])
+        _ = third
+        _ = m.chromeTick(Date().addingTimeInterval(m.settings.chromeHold + 1))
+        check(!m.chrome.active, "Chrome stint ends after a quiet spell")
+        if m.settings.chromeWatch {
+            m.lastHookChrome = .distantPast
+            _ = m.chromeTick(Date())
+            let ext = m.sessions[Monitor.chromeSid]
+            check(m.chrome.active && ext?.phase == .chrome, "debugging bar with no Claude Code Chrome use = side panel driving Chrome")
+            m.chromeBar = false
+            _ = m.chromeTick(Date().addingTimeInterval(5))
+            check(!m.chrome.active && ext?.phase == .done, "side panel done when the bar goes away")
+            // The panel itself: "Claude is responding" before any action → heads-up; a running tool → using; finished → done at once.
+            m.chromePanel = ChromeReading(bar: false, panelSeen: true, responding: true, tool: "")
+            _ = m.chromeTick(Date())
+            check(m.chrome.active && m.chromeTitle == "CLAUDE IN CHROME IS STARTING", "panel responding, no action yet = heads-up")
+            m.chromePanel = ChromeReading(bar: false, panelSeen: true, responding: true, tool: "Batch — 2 actions")
+            _ = m.chromeTick(Date())
+            check(m.chromeTitle == "CLAUDE IS USING CHROME" && m.chrome.detail == "Batch — 2 actions", "panel tool running = using Chrome")
+            m.chromeBar = true
+            m.chromePanel = ChromeReading(bar: true, panelSeen: true, responding: false, tool: "")
+            _ = m.chromeTick(Date().addingTimeInterval(1))
+            check(!m.chrome.active, "panel finished = Chrome free at once, though the debugging bar lingers")
+            m.chromeBar = false; m.chromePanel = ChromeReading()
+        } else {
+            print("SKIP  side-panel test (Chrome watching switched off in settings)")
+        }
+
         print("\(count - failures)/\(count) passed")
         try? fm.removeItem(atPath: root)
         return failures == 0 ? 0 : 1

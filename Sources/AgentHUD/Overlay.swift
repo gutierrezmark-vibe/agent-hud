@@ -26,6 +26,13 @@ final class OverlayModel: ObservableObject {
     @Published var controlQuiet: Double = 0
     @Published var holdSeconds: Double = 20
     @Published var returnedAt: Date?
+    @Published var chromeActive = false
+    @Published var chromeArming = false
+    @Published var chromeTitle = ""
+    @Published var chromeExecuting = false
+    @Published var chromeLabel = ""
+    @Published var chromeSource = ""
+    @Published var chromeReturnedAt: Date?
     @Published var toasts: [Toast] = []
     @Published var edgeGlow = true
 }
@@ -36,6 +43,7 @@ enum HUDColor {
     static let red = Color(red: 1.0, green: 0.22, blue: 0.20)
     static let magenta = Color(red: 1.0, green: 0.30, blue: 0.85)
     static let green = Color(red: 0.30, green: 1.0, blue: 0.62)
+    static let violet = Color(red: 0.62, green: 0.45, blue: 1.0)
     static let ink = Color(red: 0.02, green: 0.05, blue: 0.08)
 }
 
@@ -54,6 +62,8 @@ struct OverlayRootView: View {
                     VStack(spacing: 0) {
                         if m.controlActive && !m.gateActive { controlPill(t) }
                         if let r = m.returnedAt, Date().timeIntervalSince(r) < 2.4 { returnedPill(r) }
+                        if m.chromeActive && !m.gateActive { chromePill(t).padding(.top, m.controlActive ? 8 : 0) }
+                        else if let r = m.chromeReturnedAt, Date().timeIntervalSince(r) < 2.4 { chromeReturnedPill(r) }
                         Spacer()
                     }
                     .padding(.top, 34)
@@ -77,6 +87,9 @@ struct OverlayRootView: View {
         } else if m.controlActive {
             let p = 0.5 + 0.5 * sin(t * (m.controlExecuting ? 6 : 2.4))
             glow(HUDColor.red, intensity: m.controlExecuting ? 0.7 + 0.3 * p : 0.32 + 0.25 * p, width: m.controlExecuting ? 8 : 5)
+        } else if m.chromeActive {
+            let p = 0.5 + 0.5 * sin(t * (m.chromeArming ? 10 : m.chromeExecuting ? 4 : 2))
+            glow(m.chromeArming ? HUDColor.amber : HUDColor.violet, intensity: m.chromeArming ? 0.6 + 0.4 * p : 0.28 + 0.22 * p, width: m.chromeArming ? 8 : 4)
         } else if let r = m.returnedAt {
             let a = Date().timeIntervalSince(r)
             if a < 1.6 { glow(HUDColor.green, intensity: max(0, 1 - a / 1.6), width: 9) }
@@ -108,6 +121,36 @@ struct OverlayRootView: View {
         .foregroundStyle(.white)
         .padding(.horizontal, 18).padding(.vertical, 9)
         .background(HUDPlate(color: HUDColor.red))
+    }
+
+    func chromePill(_ t: Double) -> some View {
+        let c = m.chromeArming ? HUDColor.amber : HUDColor.violet
+        return HStack(spacing: 10) {
+            Image(systemName: "globe").font(.system(size: 14, weight: .bold)).foregroundStyle(c)
+                .opacity(m.chromeExecuting || m.chromeArming ? 0.75 + 0.25 * sin(t * 8) : 1)
+                .shadow(color: c, radius: 6)
+            Text(m.chromeTitle.isEmpty ? (m.chromeArming ? "CLAUDE IS ABOUT TO USE CHROME" : "CLAUDE IS USING CHROME") : m.chromeTitle)
+                .font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
+            Text([m.chromeSource, m.chromeLabel].filter { !$0.isEmpty }.joined(separator: " · "))
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 18).padding(.vertical, 9)
+        .background(HUDPlate(color: c))
+        .frame(maxWidth: 760)
+    }
+
+    func chromeReturnedPill(_ r: Date) -> some View {
+        let a = Date().timeIntervalSince(r)
+        return HStack(spacing: 10) {
+            Image(systemName: "globe")
+            Text("CHROME IS YOURS").font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
+        }
+        .foregroundStyle(HUDColor.green)
+        .padding(.horizontal, 18).padding(.vertical, 9)
+        .background(HUDPlate(color: HUDColor.green))
+        .opacity(a < 1.8 ? 1 : max(0, 1 - (a - 1.8) / 0.6))
     }
 
     func returnedPill(_ r: Date) -> some View {
@@ -289,8 +332,9 @@ final class OverlayController {
     }
 
     private var needsLayer: Bool {
-        model.gateActive || model.controlActive || !model.toasts.isEmpty
+        model.gateActive || model.controlActive || model.chromeActive || !model.toasts.isEmpty
             || (model.returnedAt.map { Date().timeIntervalSince($0) < 2.6 } ?? false)
+            || (model.chromeReturnedAt.map { Date().timeIntervalSince($0) < 2.6 } ?? false)
     }
 
     func update(force: Bool = false) {
