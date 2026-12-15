@@ -7,6 +7,9 @@ set -euo pipefail
 KC=~/Library/Keychains/agenthud-signing.keychain-db
 PWF=~/.claude/agent-hud/signing-keychain.pass
 NAME="AgentHUD Local Signing"
+# Always use macOS's own OpenSSL: Homebrew's OpenSSL 3+ writes .p12 files that `security import` rejects
+# ("MAC verification failed during PKCS12 import").
+openssl() { /usr/bin/openssl "$@"; }
 mkdir -p ~/.claude/agent-hud
 if [ -f "$KC" ] && [ -f "$PWF" ] && security find-identity -p codesigning "$KC" | grep -q "$NAME"; then
   echo "Signing certificate already set up."; exit 0
