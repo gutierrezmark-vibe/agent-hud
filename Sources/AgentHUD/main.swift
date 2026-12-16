@@ -131,6 +131,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         case "chromeLead": if let v = value as? Double { monitor.settings.chromeLead = min(5, max(0, v)) }
         case "chromeAccess": ChromeBar.askForAccess()
         case "chromeRelease": monitor.endChrome()
+        case "appWarn": monitor.settings.appWarn = (value as? Bool) ?? !monitor.settings.appWarn
+            if !monitor.settings.appWarn { monitor.endAppUse() }
+        case "appLead": if let v = value as? Double { monitor.settings.appLead = min(5, max(0, v)) }
+        case "appRelease": monitor.endAppUse(note: "you took it back")
         default: break
         }
         refresh()
@@ -184,6 +188,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         m.chromeLabel = ch.detail.isEmpty ? ch.label : ch.detail
         m.chromeSource = ch.sessionId == Monitor.chromeSid ? "side panel" : (ch.sessionId.flatMap { monitor.sessions[$0]?.name } ?? "")
         if on, let r = ch.returnedAt, Date().timeIntervalSince(r) < 3 { if m.chromeReturnedAt != r { m.chromeReturnedAt = r } }
+        let au = monitor.appUse
+        m.appActive = au.active && on
+        m.appArming = au.armingUntil.map { $0 > Date() } ?? false
+        m.appTitle = monitor.appTitle
+        m.appExecuting = au.inflight > 0
+        m.appLabel = au.detail.isEmpty ? au.label : au.detail
+        m.appSource = au.sessionId.flatMap { monitor.sessions[$0]?.name } ?? ""
+        if on, let r = au.returnedAt, Date().timeIntervalSince(r) < 3 { if m.appReturnedAt != r { m.appReturnedName = au.returnedApp; m.appReturnedAt = r } }
 
         // Toasts: one per session that needs you; short-lived ones for finished/failed turns.
         var toasts: [Toast] = []
@@ -210,7 +222,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
     }
 
     func sweepToasts() {
-        if !overlay.model.toasts.isEmpty || overlay.model.returnedAt != nil || overlay.model.chromeReturnedAt != nil || overlay.model.chromeActive { updateOverlay() }
+        if !overlay.model.toasts.isEmpty || overlay.model.returnedAt != nil || overlay.model.chromeReturnedAt != nil || overlay.model.chromeActive
+            || overlay.model.appReturnedAt != nil || overlay.model.appActive { updateOverlay() }
     }
 
     // MARK: menu bar
@@ -258,6 +271,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         menu.addItem(item("Pause Before Claude Starts Using Chrome", #selector(toggleChromeLead), on: s.chromeLead > 0))
         if monitor.chrome.active { menu.addItem(item("Mark Chrome as Mine Again", #selector(releaseChrome))) }
         menu.addItem(.separator())
+        menu.addItem(item("Warn When Claude Uses an App (Safari, scripts)", #selector(toggleAppWarn), on: s.appWarn))
+        menu.addItem(item("Pause Before Claude Starts Using an App", #selector(toggleAppLead), on: s.appLead > 0))
+        if monitor.appUse.active {
+            menu.addItem(item("Mark \(monitor.appUse.app.isEmpty ? "the App" : monitor.appUse.app) as Mine Again", #selector(releaseApp)))
+        }
+        menu.addItem(.separator())
         menu.addItem(item("Quit AgentHUD", #selector(quit), key: "q"))
     }
 
@@ -278,6 +297,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
     @objc func toggleVoice() { control("voice", nil) }
     @objc func toggleChromeWatch() { control("chromeWatch", nil) }
     @objc func askChromeAccess() { control("chromeAccess", nil) }
+    @objc func toggleAppWarn() { control("appWarn", nil) }
+    @objc func toggleAppLead() { control("appLead", monitor.settings.appLead > 0 ? 0.0 : 1.5) }
+    @objc func releaseApp() { control("appRelease", nil) }
     @objc func toggleChromeLead() { control("chromeLead", monitor.settings.chromeLead > 0 ? 0.0 : 1.5) }
     @objc func releaseChrome() { control("chromeRelease", nil) }
 
@@ -401,6 +423,14 @@ if let i = CommandLine.arguments.firstIndex(of: "--selftest") {
     let a = CommandLine.arguments
     let code = MainActor.assumeIsolated { SelfTest.run(dir: i + 1 < a.count ? a[i + 1] : FileManager.default.currentDirectoryPath) }
     exit(code)
+}
+
+/// `AgentHUD --classify "<shell command>" [folder it runs in]`: what the screen guard makes of a command (no app started).
+if let i = CommandLine.arguments.firstIndex(of: "--classify"), i + 1 < CommandLine.arguments.count {
+    let a = CommandLine.arguments
+    let h = ToolKind.screen("Bash", input: ["command": a[i + 1]], cwd: i + 2 < a.count ? a[i + 2] : FileManager.default.currentDirectoryPath)
+    print("kind: \(h.kind.rawValue)  app: \(h.app.isEmpty ? "-" : h.app)  script: \(h.script)  note: \(h.note.isEmpty ? "-" : h.note)")
+    exit(0)
 }
 
 /// Transparent strip that drags the window (double-click zooms, like a title bar).

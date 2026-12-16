@@ -150,7 +150,7 @@ extension Monitor {
             } else if let blocks = m["content"] as? [[String: Any]] {
                 for b in blocks where b["type"] as? String == "tool_result" {
                     if let id = b["tool_use_id"] as? String, let t = s.inflight.removeValue(forKey: id),
-                       live, t.kind == .takeover || t.kind == .appControl { screenActionDone() }
+                       live, t.kind == .takeover || t.kind == .appControl { screenActionDone(); if t.kind == .appControl { appActionDone() } }
                     if b["is_error"] as? Bool == true { s.errorCount += 1 }
                 }
                 if s.inflight.isEmpty, ![.done, .ended].contains(s.phase) { s.setPhase(.thinking) }
@@ -176,7 +176,8 @@ extension Monitor {
                         let tool = Self.enchanteTool(b["name"] as? String ?? "?")
                         var input = b["input"] as? [String: Any] ?? [:]
                         if input["file_path"] == nil, let p = input["path"] { input["file_path"] = p }
-                        let (kind, note) = ToolKind.classify(tool, input: input)
+                        let hit = ToolKind.screen(tool, input: input, cwd: s.cwd.isEmpty ? nil : s.cwd)
+                        let (kind, note) = (hit.kind, hit.note)
                         let label = Self.label(tool), base = Self.detail(tool, input)
                         let detail = note.isEmpty ? base : base.isEmpty ? note : "\(base) · \(note)"
                         s.toolCount += 1
@@ -186,6 +187,8 @@ extension Monitor {
                         // Enchanté sends no hooks, so it can't be held back; the screen warning lights up as soon as its log
                         // shows a mouse/keyboard action, and the screen is handed back when that action reports back.
                         if live, kind == .takeover { beginControl(s, label, detail) }
+                        // Working in an app without the mouse (Safari by script, AppleScript): the app heads-up.
+                        if live, kind == .appControl { _ = appAction(s, app: hit.app, label, detail, limit: hit.script ? 960 : 90) { _ in } }
                     default: break
                     }
                 }

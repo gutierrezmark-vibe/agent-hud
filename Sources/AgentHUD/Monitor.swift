@@ -98,12 +98,23 @@ enum ToolKind: String {
     var weight: Int { phase.priority }
 
     /// Like classify(_:), but also looks inside shell commands: Brio has no computer-use tools, it drives the screen with
-    /// scripts (safari-control, screencapture, osascript). Returns the kind and a short note on what the command does.
-    static func classify(_ name: String, input: [String: Any]) -> (kind: ToolKind, note: String) {
-        if name.hasPrefix(chromePrefix) { return (chromeKind(name, input), "") }
+    /// scripts (safari-control, screencapture, osascript, and scripts that run those). Returns the kind and a short note.
+    static func classify(_ name: String, input: [String: Any], cwd: String? = nil) -> (kind: ToolKind, note: String) {
+        let h = screen(name, input: input, cwd: cwd)
+        return (h.kind, h.note)
+    }
+
+    /// classify(_:input:) with the app it works in and whether a whole script drives it.
+    static func screen(_ name: String, input: [String: Any], cwd: String? = nil) -> ScreenHit {
+        if name.hasPrefix(chromePrefix) { return ScreenHit(kind: chromeKind(name, input), note: "") }
         let k = classify(name)
+        if k == .appControl {
+            // Claude Code's own app tools (app_click, app_type …): the app they name, when they do.
+            let app = ["app", "app_name", "appName", "application", "bundle_id"].lazy.compactMap { input[$0] as? String }.first ?? ""
+            return ScreenHit(kind: k, note: "", app: app)
+        }
         guard k == .shell, name == "Bash" || name == "PowerShell", let cmd = input["command"] as? String,
-              let hit = screenCommand(cmd) else { return (k, "") }
+              let hit = ScreenScan.command(cmd, cwd: cwd) else { return ScreenHit(kind: k, note: "") }
         return hit
     }
 
@@ -112,22 +123,8 @@ enum ToolKind: String {
     /// Steps that act inside Safari without the mouse (accessibility press, JavaScript in a tab).
     static let safariApp: Set<String> = ["js", "press"]
 
-    static func screenCommand(_ c: String) -> (kind: ToolKind, note: String)? {
-        func has(_ re: String) -> Bool { c.range(of: re, options: .regularExpression) != nil }
-        if c.contains("safari-control") {
-            guard let steps = safariSteps(c) else { return (.takeover, "Safari control") }
-            let kind: ToolKind = steps.contains(where: safariTouch.contains) ? .takeover : steps.contains(where: safariApp.contains) ? .appControl : .observe
-            var seen: [String] = []
-            for st in steps where !seen.contains(st) { seen.append(st) }
-            return (kind, "Safari: " + seen.prefix(6).joined(separator: ", "))
-        }
-        if has(#"(^|[\s;&|/(])cliclick(\s|$)"#) { return (.takeover, "cliclick: mouse/keys") }
-        if c.contains("osascript") {
-            if c.contains("System Events"), has(#"keystroke|key code|click|key down"#) { return (.takeover, "AppleScript: keys/clicks") }
-            if c.contains("tell application") { return (.appControl, "AppleScript") }
-        }
-        if has(#"(^|[\s;&|/(])screencapture(\s|$)"#) { return (.observe, "Screenshot") }
-        return nil
+    static func screenCommand(_ c: String, cwd: String? = nil) -> (kind: ToolKind, note: String)? {
+        ScreenScan.command(c, cwd: cwd).map { ($0.kind, $0.note) }
     }
 
     /// The steps safari-control is about to run, from the action.json next to it (nil when it can't be read).
@@ -152,6 +149,8 @@ struct Inflight {
     let detail: String
     let kind: ToolKind
     let start: Date
+    /// Seconds it may run without reporting back before it counts as lost (0 = the usual rule).
+    var limit: Double = 0
 }
 
 final class AgentInfo {
@@ -368,6 +367,12 @@ struct Settings {
     var chromeLead: Double { get { d.object(forKey: "chromeLead") as? Double ?? 1.5 } set { d.set(newValue, forKey: "chromeLead") } }
     /// Seconds after Claude's last Chrome action that Chrome still counts as Claude's.
     var chromeHold: Double { get { d.object(forKey: "chromeHold") as? Double ?? 15 } set { d.set(newValue, forKey: "chromeHold") } }
+    /// Warn when Claude works in an app without the mouse (Safari by script, AppleScript): see AppUse.swift.
+    var appWarn: Bool { get { d.object(forKey: "appWarn") as? Bool ?? true } set { d.set(newValue, forKey: "appWarn") } }
+    /// Heads-up before the first app action of a stint runs (seconds, 0 = none).
+    var appLead: Double { get { d.object(forKey: "appLead") as? Double ?? 1.5 } set { d.set(newValue, forKey: "appLead") } }
+    /// Seconds after Claude's last app action that the app still counts as Claude's.
+    var appHold: Double { get { d.object(forKey: "appHold") as? Double ?? 30 } set { d.set(newValue, forKey: "appHold") } }
 }
 
 struct FeedItem {
@@ -521,6 +526,8 @@ final class Monitor {
     var chromePanel = ChromeReading()
     /// Last time a Claude Code chat used a Claude in Chrome tool.
     var lastHookChrome = Date.distantPast
+    /// Claude working in an app without the mouse (see AppUse.swift).
+    var appUse = AppUseState()
     private var gateSeq = 0
     private var changePending = false
     private var timer: Timer?
@@ -769,10 +776,13 @@ final class Monitor {
         let tool = j["tool_name"] as? String ?? "?"
         let input = j["tool_input"] as? [String: Any] ?? [:]
         let tuid = j["tool_use_id"] as? String ?? UUID().uuidString
-        let (kind, note) = ToolKind.classify(tool, input: input)
+        let hit = ToolKind.screen(tool, input: input, cwd: (j["cwd"] as? String) ?? (s.cwd.isEmpty ? nil : s.cwd))
+        let (kind, note) = (hit.kind, hit.note)
         let label = Self.label(tool)
         let base = Self.detail(tool, input)
         let detail = note.isEmpty ? base : base.isEmpty ? note : "\(base) · \(note)"
+        // A script that drives an app runs as long as the command may (its timeout, default 15 min); a single step, seconds.
+        let limit: Double = hit.script ? min(max(((input["timeout"] as? NSNumber)?.doubleValue ?? 900_000) / 1000, 60), 7200) + 60 : 0
         s.toolCount += 1
         s.kindCounts[kind.rawValue, default: 0] += 1
 
@@ -786,7 +796,7 @@ final class Monitor {
             a.toolCount += 1; a.lastTool = label; a.lastDetail = detail
             a.lastEvent = Date(); a.inflight[tuid] = Date()
         } else {
-            s.inflight[tuid] = Inflight(label: label, detail: detail, kind: kind, start: Date())
+            s.inflight[tuid] = Inflight(label: label, detail: detail, kind: kind, start: Date(), limit: limit)
             if kind == .agent { s.pendingAgentDescs.append(detail) }
             if tool == "SendMessage", let to = input["to"] as? String,
                let a = s.agents[to] ?? s.agents.values.first(where: { $0.desc == to }), a.ended != nil {
@@ -802,7 +812,7 @@ final class Monitor {
         }
         // Subagents that drive the screen still own the screen.
         if agentId != nil, kind == .takeover || kind == .appControl || kind == .chrome || kind == .ask || kind == .access {
-            s.inflight[tuid] = Inflight(label: label, detail: detail, kind: kind, start: Date())
+            s.inflight[tuid] = Inflight(label: label, detail: detail, kind: kind, start: Date(), limit: limit)
             s.recompute()
         }
         if kind == .access || kind == .ask { sound("Ping") }
@@ -813,6 +823,7 @@ final class Monitor {
         if tool.hasPrefix(ToolKind.chromePrefix) { lastHookChrome = Date() }
         if kind == .takeover { return gateOrProceed(s, tuid: tuid, label: label, detail: detail, respond: respond) }
         if kind == .chrome { return chromeAction(s, label, detail, respond: respond) }
+        if kind == .appControl { return appAction(s, app: hit.app, label, detail.isEmpty ? label : detail, limit: max(90, limit), respond: respond) }
         return false
     }
 
@@ -869,6 +880,7 @@ final class Monitor {
         }
         if kind == .release, control.active { endControl() }
         if kind == .chrome { chromeActionDone() }
+        if kind == .appControl { appActionDone() }
         if s.phase == .waiting || s.phase == .arming || !s.inflight.isEmpty || [.working, .observing, .browsing, .chrome, .operating, .control].contains(s.phase) {
             s.waitReason = ""
             if s.phase == .waiting && s.inflight.isEmpty { s.setPhase(.thinking) }
@@ -1063,6 +1075,7 @@ final class Monitor {
             dirty = true
         }
         if chromeTick(now) { dirty = true }
+        if appUseTick(now) { dirty = true }
         if chrome.active || chrome.returnedAt.map({ now.timeIntervalSince($0) < 3 }) == true { dirty = true }
         for (id, s) in sessions {
             if let e = s.endedAt, now.timeIntervalSince(e) > 90 { sessions.removeValue(forKey: id); dirty = true; continue }
@@ -1072,7 +1085,8 @@ final class Monitor {
             // so give up on them once the session has been silent for 90 s; other tools (long builds) get 15 min.
             let silent = now.timeIntervalSince(s.lastEvent)
             let stale = s.inflight.filter {
-                [.takeover, .appControl, .observe, .browser, .chrome].contains($0.value.kind) ? silent > 90 : now.timeIntervalSince($0.value.start) > 900
+                $0.value.limit > 0 ? silent > $0.value.limit
+                    : [.takeover, .appControl, .observe, .browser, .chrome].contains($0.value.kind) ? silent > 90 : now.timeIntervalSince($0.value.start) > 900
             }
             if !stale.isEmpty { stale.keys.forEach { s.inflight.removeValue(forKey: $0) }; s.recompute(); dirty = true }
         }
@@ -1308,10 +1322,12 @@ final class Monitor {
                         "returnedAt": control.returnedAt.map(ms) ?? 0, "hold": settings.holdSeconds],
             "gate": gate,
             "chrome": chromeSnapshot,
+            "app": appSnapshot,
             "limits": limits, "limitsAt": limitsAt.map(ms) ?? 0,
             "settings": ["gate": settings.gateEnabled, "countdown": settings.countdown, "sounds": settings.sounds,
                          "overlay": settings.overlay, "toasts": settings.toasts, "pinned": settings.pinned,
-                         "chromeWatch": settings.chromeWatch, "chromeLead": settings.chromeLead],
+                         "chromeWatch": settings.chromeWatch, "chromeLead": settings.chromeLead,
+                         "appWarn": settings.appWarn, "appLead": settings.appLead],
             "sessions": sess,
         ]
     }

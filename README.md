@@ -53,6 +53,19 @@ While you're using the mouse or keyboard, the countdown resets. **GO NOW** lets 
 **BLOCK**, or 30 s of you still working, denies it with a message telling Claude to ask first.
 Brio drives the screen with scripts rather than Claude Code's computer-use tools; the guard also catches those: `safari-control` steps that click, drag, scroll, type, press keys or bring Safari forward, `osascript` System Events keystrokes/clicks and `cliclick`. Screenshots, `read` steps and Safari JavaScript only show as watching / operating. Enchanté can't be held back (no hooks): the glow and panel show while its log says it is using the mouse or keyboard.
 If an action never reports back (you pressed Esc, say), the screen is released after 60 s.
+
+## Claude using an app (Safari, OmniGraffle…)
+Work in an app that doesn't move your mouse gets its own heads-up: a cyan screen edge, a **CLAUDE IS USING SAFARI**
+pill ("hands off"), a spoken warning, and **SAFARI IS YOURS** when it lets go. The first action of a stint waits 1.5 s
+(amber, **ABOUT TO USE SAFARI**) so a window that pops up doesn't catch you mid-typing. It covers `safari-control` `js` /
+`press` steps, AppleScript (`osascript -e 'tell application "…"'` or an `.applescript` file), Claude Code's own `app_*`
+tools, and **scripts that do those things from inside**: for a `python3`/`bash`/`node`… script about to run, the HUD
+reads the script (and the `.applescript` files it names) for `safari-control`, `osascript` and `cliclick`. Camden's Web
+Modeler push (`push_wm.py`) is caught this way and stays on for as long as the push runs. Scripts that press keys or
+click (System Events, `cliclick`) get the full countdown instead. Commands that only read, search or write those
+scripts, and text inside here-documents, don't count. The stint ends when the reply finishes or after 30 s with no app
+action. Menu: *Warn When Claude Uses an App*, *Pause Before Claude Starts Using an App*, *Mark Safari as Mine Again*.
+`AgentHUD --classify "<command>" [folder]` prints what the guard makes of a command, handy when a warning seems missing.
 The overlay is excluded from screen capture, so Claude's screenshots don't see it.
 
 ## Claude in Chrome

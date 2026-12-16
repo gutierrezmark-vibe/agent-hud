@@ -33,6 +33,14 @@ final class OverlayModel: ObservableObject {
     @Published var chromeLabel = ""
     @Published var chromeSource = ""
     @Published var chromeReturnedAt: Date?
+    @Published var appActive = false
+    @Published var appArming = false
+    @Published var appTitle = ""
+    @Published var appExecuting = false
+    @Published var appLabel = ""
+    @Published var appSource = ""
+    @Published var appReturnedAt: Date?
+    @Published var appReturnedName = ""
     @Published var toasts: [Toast] = []
     @Published var edgeGlow = true
 }
@@ -64,6 +72,8 @@ struct OverlayRootView: View {
                         if let r = m.returnedAt, Date().timeIntervalSince(r) < 2.4 { returnedPill(r) }
                         if m.chromeActive && !m.gateActive { chromePill(t).padding(.top, m.controlActive ? 8 : 0) }
                         else if let r = m.chromeReturnedAt, Date().timeIntervalSince(r) < 2.4 { chromeReturnedPill(r) }
+                        if m.appActive && !m.gateActive { appPill(t).padding(.top, m.controlActive || m.chromeActive ? 8 : 0) }
+                        else if let r = m.appReturnedAt, Date().timeIntervalSince(r) < 2.4 { appReturnedPill(r) }
                         Spacer()
                     }
                     .padding(.top, 34)
@@ -90,6 +100,9 @@ struct OverlayRootView: View {
         } else if m.chromeActive {
             let p = 0.5 + 0.5 * sin(t * (m.chromeArming ? 10 : m.chromeExecuting ? 4 : 2))
             glow(m.chromeArming ? HUDColor.amber : HUDColor.violet, intensity: m.chromeArming ? 0.6 + 0.4 * p : 0.28 + 0.22 * p, width: m.chromeArming ? 8 : 4)
+        } else if m.appActive {
+            let p = 0.5 + 0.5 * sin(t * (m.appArming ? 10 : m.appExecuting ? 4 : 2))
+            glow(m.appArming ? HUDColor.amber : HUDColor.cyan, intensity: m.appArming ? 0.6 + 0.4 * p : 0.3 + 0.22 * p, width: m.appArming ? 8 : 4)
         } else if let r = m.returnedAt {
             let a = Date().timeIntervalSince(r)
             if a < 1.6 { glow(HUDColor.green, intensity: max(0, 1 - a / 1.6), width: 9) }
@@ -139,6 +152,36 @@ struct OverlayRootView: View {
         .padding(.horizontal, 18).padding(.vertical, 9)
         .background(HUDPlate(color: c))
         .frame(maxWidth: 760)
+    }
+
+    func appPill(_ t: Double) -> some View {
+        let c = m.appArming ? HUDColor.amber : HUDColor.cyan
+        return HStack(spacing: 10) {
+            Image(systemName: "macwindow").font(.system(size: 14, weight: .bold)).foregroundStyle(c)
+                .opacity(m.appExecuting || m.appArming ? 0.75 + 0.25 * sin(t * 8) : 1)
+                .shadow(color: c, radius: 6)
+            Text(m.appTitle).font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
+            Text((["hands off"] + [m.appSource, m.appLabel].filter { !$0.isEmpty }).joined(separator: " · "))
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 18).padding(.vertical, 9)
+        .background(HUDPlate(color: c))
+        .frame(maxWidth: 760)
+    }
+
+    func appReturnedPill(_ r: Date) -> some View {
+        let a = Date().timeIntervalSince(r)
+        return HStack(spacing: 10) {
+            Image(systemName: "macwindow")
+            Text("\(m.appReturnedName.isEmpty ? "YOUR APP" : m.appReturnedName.uppercased()) IS YOURS")
+                .font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
+        }
+        .foregroundStyle(HUDColor.green)
+        .padding(.horizontal, 18).padding(.vertical, 9)
+        .background(HUDPlate(color: HUDColor.green))
+        .opacity(a < 1.8 ? 1 : max(0, 1 - (a - 1.8) / 0.6))
     }
 
     func chromeReturnedPill(_ r: Date) -> some View {
@@ -332,9 +375,10 @@ final class OverlayController {
     }
 
     private var needsLayer: Bool {
-        model.gateActive || model.controlActive || model.chromeActive || !model.toasts.isEmpty
+        model.gateActive || model.controlActive || model.chromeActive || model.appActive || !model.toasts.isEmpty
             || (model.returnedAt.map { Date().timeIntervalSince($0) < 2.6 } ?? false)
             || (model.chromeReturnedAt.map { Date().timeIntervalSince($0) < 2.6 } ?? false)
+            || (model.appReturnedAt.map { Date().timeIntervalSince($0) < 2.6 } ?? false)
     }
 
     func update(force: Bool = false) {

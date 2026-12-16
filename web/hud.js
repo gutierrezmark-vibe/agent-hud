@@ -732,6 +732,11 @@ function renderScreen() {
     state = ch.arming ? 'arming' : 'chrome';
     title = ch.title || (ch.arming ? 'ABOUT TO USE CHROME' : 'CLAUDE IS USING CHROME');
     detail = `${ch.extension ? 'Claude in Chrome side panel' : ch.session}${ch.detail || ch.label ? ' · ' + (ch.detail || ch.label) : ''} · your mouse is free`;
+  } else if (snap?.app?.active) {
+    const ap = snap.app;
+    state = ap.arming ? 'arming' : 'chrome';
+    title = ap.title || `CLAUDE IS USING ${(ap.app || 'AN APP').toUpperCase()}`;
+    detail = `${ap.session}${ap.detail || ap.label ? ' · ' + (ap.detail || ap.label) : ''} · hands off ${ap.app || 'that app'}, your mouse is free`;
   } else if (ctl.returnedAt && now() - ctl.returnedAt < 60000) {
     state = 'returned'; title = 'SCREEN IS YOURS'; detail = `Claude released control ${dur(now() - ctl.returnedAt)} ago.`;
   }
@@ -773,6 +778,7 @@ function renderTop() {
   let sub = P.label, meta = '';
   if (snap?.gate) { sub = `Hands off — ${snap.gate.label}${snap.gate.detail ? ' · ' + snap.gate.detail : ''}`; meta = snap.gate.session; }
   else if (snap?.control?.active) { sub = snap.control.executing ? `${snap.control.label} · ${snap.control.detail}` : 'Holding the screen between actions'; meta = snap.control.session; }
+  else if (snap?.app?.active) { sub = `Using ${snap.app.app || 'an app'}${snap.app.detail ? ' · ' + snap.app.detail : ''}`; meta = snap.app.session.toUpperCase(); }
   else if (snap?.chrome?.active) { sub = `Using Chrome${snap.chrome.detail ? ' · ' + snap.chrome.detail : ''}`; meta = snap.chrome.extension ? 'CLAUDE IN CHROME' : snap.chrome.session.toUpperCase(); }
   else if (lead) {
     if (lead.phase === 'waiting') sub = lead.waitReason || 'Waiting for your response';

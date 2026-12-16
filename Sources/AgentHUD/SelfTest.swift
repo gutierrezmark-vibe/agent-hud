@@ -230,6 +230,79 @@ enum SelfTest {
             print("SKIP  side-panel test (Chrome watching switched off in settings)")
         }
 
+        // 12. Brio driving Safari from inside scripts (Camden's Web Modeler push) and AppleScript files; the app heads-up.
+        let wm = root + "/skill dir/web_modeler"
+        try? fm.createDirectory(atPath: wm, withIntermediateDirectories: true)
+        fm.createFile(atPath: wm + "/open_own.applescript", contents: Data("""
+            on run argv
+            \ttell application "Safari"
+            \t\tmake new document with properties {URL:item 1 of argv}
+            \tend tell
+            end run
+            """.utf8))
+        fm.createFile(atPath: wm + "/push_wm.py", contents: Data("""
+            import os, subprocess
+            HERE = os.path.dirname(os.path.abspath(__file__))
+            RUN_OWN = os.path.join(HERE, 'open_own.applescript')
+            subprocess.run(['osascript', RUN_OWN, 'https://example.com'])
+            """.utf8))
+        fm.createFile(atPath: wm + "/typer.py", contents: Data("""
+            import subprocess
+            subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "v" using command down'])
+            """.utf8))
+        fm.createFile(atPath: wm + "/plain.py", contents: Data("print('hello')\n".utf8))
+        let push = "cd \"\(wm)\" && /usr/bin/python3 push_wm.py --file x.bpmn"
+        let ph = ToolKind.screen("Bash", input: ["command": push])
+        check(ph.kind == .appControl && ph.app == "Safari" && ph.script, "Camden's push script = using Safari (\(ph.note))")
+        check(ToolKind.screen("Bash", input: ["command": "/usr/bin/python3 push_wm.py"], cwd: wm).app == "Safari", "script found from the chat's folder")
+        check(ToolKind.screen("Bash", input: ["command": "osascript \"\(wm)/open_own.applescript\" https://x"]).app == "Safari", "osascript file.applescript = using Safari")
+        check(ToolKind.classify("Bash", input: ["command": "python3 \"\(wm)/typer.py\""]).kind == .takeover, "script that types keys = takes the screen")
+        check(ToolKind.classify("Bash", input: ["command": "/usr/bin/python3 \"\(wm)/plain.py\""]).kind == .shell, "ordinary script stays a command")
+        check(ToolKind.classify("Bash", input: ["command": "cd \"\(wm)\" && cat push_wm.py && git add push_wm.py"]).kind == .shell, "reading a script doesn't run it")
+        check(ToolKind.classify("Bash", input: ["command": "grep -rn -E \"safari-control|osascript|tell application\" ."]).kind == .shell, "searching for the words isn't using Safari")
+        check(ToolKind.screen("Bash", input: ["command": "cd \"\(wm)\" && osascript \"$PWD/open_own.applescript\" u"]).app == "Safari", "$PWD in the path is filled in")
+        check(ToolKind.screen("Bash", input: ["command": "D=\"\(wm)\" && osascript \"$D/open_own.applescript\" u"]).app == "Safari", "a variable set earlier is filled in")
+        check(ToolKind.classify("Bash", input: ["command": "cat > notes.md <<'EOF'\nosascript -e 'tell application \"Safari\" to activate'\n\(tools)/safari-control\nEOF\nls"]).kind == .shell,
+              "text written into a file (here-document) isn't run")
+        check(ToolKind.screen("Bash", input: ["command": "cat > a.js <<'EOF'\nx\nEOF\nosascript -e 'tell application \"Safari\" to activate'"]).app == "Safari",
+              "the command after a here-document is still seen")
+        steps(["js"])
+        check(ToolKind.classify("Bash", input: ["command": "zsh -c '\(cmd)'"]).kind == .appControl, "safari-control inside zsh -c still seen")
+        var held: String?
+        ev(m, "UserPromptSubmit", "chat-5", ["prompt": "push the flow"])
+        m.ingest(["hook_event_name": "PreToolUse", "session_id": "chat-5", "cwd": wm, "tool_name": "Bash", "tool_use_id": "p1",
+                  "tool_input": ["command": push, "description": "Push Concealed Shortage version 18"]]) { held = $0 }
+        if m.settings.appWarn {
+            check(m.appUse.active && m.appUse.app == "Safari" && m.appTitle.hasSuffix("USE SAFARI"), "push starts a Safari heads-up: \(m.appTitle)")
+            check(m.settings.appLead > 0 ? held == nil : held == "", "first app action of a stint waits for the heads-up")
+            check(m.appUse.limit > 600, "a script may run for minutes without counting as lost")
+            m.appUse.armingUntil = nil
+            check(m.appTitle == "CLAUDE IS USING SAFARI", "then: CLAUDE IS USING SAFARI")
+            _ = m.appUseTick(Date().addingTimeInterval(200))
+            check(m.appUse.active, "still Safari's while the 3-minute push runs")
+            ev(m, "PostToolUse", "chat-5", ["tool_name": "Bash", "tool_use_id": "p1", "tool_input": ["command": push]])
+            var again: String?
+            m.ingest(["hook_event_name": "PreToolUse", "session_id": "chat-5", "cwd": wm, "tool_name": "Bash", "tool_use_id": "p2",
+                      "tool_input": ["command": push]]) { again = $0 }
+            check(again == "", "later app actions in the stint run at once")
+            ev(m, "PostToolUse", "chat-5", ["tool_name": "Bash", "tool_use_id": "p2", "tool_input": ["command": push]])
+            _ = m.appUseTick(Date().addingTimeInterval(5))
+            check(m.appUse.active, "short pause between steps: still Safari's")
+            _ = m.appUseTick(Date().addingTimeInterval(m.settings.appHold + 1))
+            check(!m.appUse.active && m.appUse.returnedApp == "Safari", "quiet spell: Safari is yours again")
+            // A subagent (Camden) running safari-control js steps.
+            ev(m, "PreToolUse", "chat-5", ["agent_id": "CAM", "agent_type": "camden", "tool_name": "Bash", "tool_use_id": "j1",
+                                           "tool_input": ["command": cmd, "description": "Read the diagram"]])
+            check(m.appUse.active && m.appUse.app == "Safari", "Camden's js step = using Safari")
+            ev(m, "PostToolUse", "chat-5", ["agent_id": "CAM", "tool_name": "Bash", "tool_use_id": "j1", "tool_input": ["command": cmd]])
+            ev(m, "SubagentStop", "chat-5", ["agent_id": "CAM", "agent_type": "camden"])
+            ev(m, "Stop", "chat-5", ["last_assistant_message": "Pushed."])
+            _ = m.appUseTick(Date())
+            check(!m.appUse.active, "reply finished = Safari free at once")
+        } else {
+            print("SKIP  app heads-up test (switched off in settings)")
+        }
+
         print("\(count - failures)/\(count) passed")
         try? fm.removeItem(atPath: root)
         return failures == 0 ? 0 : 1
