@@ -65,6 +65,9 @@ Modeler push (`push_wm.py`) is caught this way and stays on for as long as the p
 click (System Events, `cliclick`) get the full countdown instead. Commands that only read, search or write those
 scripts, and text inside here-documents, don't count. The stint ends when the reply finishes or after 30 s with no app
 action. Menu: *Warn When Claude Uses an App*, *Pause Before Claude Starts Using an App*, *Mark Safari as Mine Again*.
+With several displays, the app (and Chrome) heads-up lights only the display(s) showing that app's windows, and its pill
+moves there too; if no window is found (minimised, another Space) every display lights up. `AgentHUD --where Safari`
+shows which display that is. The red screen-takeover warning still covers every display.
 `AgentHUD --classify "<command>" [folder]` prints what the guard makes of a command, handy when a warning seems missing.
 The overlay is excluded from screen capture, so Claude's screenshots don't see it.
 

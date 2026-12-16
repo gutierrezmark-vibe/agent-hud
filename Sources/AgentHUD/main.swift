@@ -188,7 +188,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         m.chromeLabel = ch.detail.isEmpty ? ch.label : ch.detail
         m.chromeSource = ch.sessionId == Monitor.chromeSid ? "side panel" : (ch.sessionId.flatMap { monitor.sessions[$0]?.name } ?? "")
         if on, let r = ch.returnedAt, Date().timeIntervalSince(r) < 3 { if m.chromeReturnedAt != r { m.chromeReturnedAt = r } }
+        // Light only the display(s) showing that app (Safari on display 2 → display 2), looked up while it's in use.
+        if ch.active && on {
+            let d = AppDisplays.of(app: "Google Chrome", bundleIds: ChromeBar.bundleIds)
+            if d != m.chromeDisplays { m.chromeDisplays = d }
+        }
         let au = monitor.appUse
+        if au.active && on {
+            let d = AppDisplays.of(app: au.app, bundleIds: au.app == "Safari" ? ["com.apple.Safari"] : [])
+            if d != m.appDisplays { m.appDisplays = d }
+        }
         m.appActive = au.active && on
         m.appArming = au.armingUntil.map { $0 > Date() } ?? false
         m.appTitle = monitor.appTitle
@@ -423,6 +432,19 @@ if let i = CommandLine.arguments.firstIndex(of: "--selftest") {
     let a = CommandLine.arguments
     let code = MainActor.assumeIsolated { SelfTest.run(dir: i + 1 < a.count ? a[i + 1] : FileManager.default.currentDirectoryPath) }
     exit(code)
+}
+
+/// `AgentHUD --where <App>`: which displays the app's windows are on (what the app heads-up would light).
+if let i = CommandLine.arguments.firstIndex(of: "--where"), i + 1 < CommandLine.arguments.count {
+    let app = CommandLine.arguments[i + 1]
+    let found = AppDisplays.of(app: app, bundleIds: app == "Safari" ? ["com.apple.Safari"] : app == "Google Chrome" ? ChromeBar.bundleIds : [])
+    for s in NSScreen.screens {
+        let id = AppDisplays.id(of: s)
+        print("display \(id) \"\(s.localizedName)\" \(Int(s.frame.width))x\(Int(s.frame.height)) at \(Int(s.frame.minX)),\(Int(s.frame.minY))"
+              + (s == NSScreen.screens.first ? " (menu bar)" : "") + (found.contains(id) ? "  <- \(app) is here" : ""))
+    }
+    if found.isEmpty { print("\(app): no window found on any display (every display would light up)") }
+    exit(0)
 }
 
 /// `AgentHUD --classify "<shell command>" [folder it runs in]`: what the screen guard makes of a command (no app started).

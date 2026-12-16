@@ -41,6 +41,9 @@ final class OverlayModel: ObservableObject {
     @Published var appSource = ""
     @Published var appReturnedAt: Date?
     @Published var appReturnedName = ""
+    /// Displays showing the app / Chrome in use (empty = not found: every display).
+    @Published var appDisplays: Set<CGDirectDisplayID> = []
+    @Published var chromeDisplays: Set<CGDirectDisplayID> = []
     @Published var toasts: [Toast] = []
     @Published var edgeGlow = true
 }
@@ -59,24 +62,32 @@ enum HUDColor {
 
 struct OverlayRootView: View {
     @ObservedObject var m: OverlayModel
-    let showsBanners: Bool   // only the main screen carries pills and toasts
+    let showsBanners: Bool   // only the main screen carries pills and toasts (the app and Chrome pills follow their app)
+    var displayID: CGDirectDisplayID = 0
+
+    /// The app or Chrome heads-up belongs on this display: one of its windows is here (or nobody knows where it is).
+    func here(_ displays: Set<CGDirectDisplayID>) -> Bool { displays.isEmpty ? true : displays.contains(displayID) }
+    /// Its pill: on the displays showing the app, else the main one.
+    func pillHere(_ displays: Set<CGDirectDisplayID>) -> Bool { displays.isEmpty ? showsBanners : displays.contains(displayID) }
 
     var body: some View {
         TimelineView(.animation) { tl in
             let t = tl.date.timeIntervalSinceReferenceDate
             ZStack {
                 if m.edgeGlow { edge(t) }
+                VStack(spacing: 0) {
+                    let control = showsBanners && m.controlActive && !m.gateActive
+                    let chrome = pillHere(m.chromeDisplays) && m.chromeActive && !m.gateActive
+                    if control { controlPill(t) }
+                    if showsBanners, let r = m.returnedAt, Date().timeIntervalSince(r) < 2.4 { returnedPill(r) }
+                    if chrome { chromePill(t).padding(.top, control ? 8 : 0) }
+                    else if pillHere(m.chromeDisplays), let r = m.chromeReturnedAt, Date().timeIntervalSince(r) < 2.4 { chromeReturnedPill(r) }
+                    if pillHere(m.appDisplays) && m.appActive && !m.gateActive { appPill(t).padding(.top, control || chrome ? 8 : 0) }
+                    else if pillHere(m.appDisplays), let r = m.appReturnedAt, Date().timeIntervalSince(r) < 2.4 { appReturnedPill(r) }
+                    Spacer()
+                }
+                .padding(.top, 34)
                 if showsBanners {
-                    VStack(spacing: 0) {
-                        if m.controlActive && !m.gateActive { controlPill(t) }
-                        if let r = m.returnedAt, Date().timeIntervalSince(r) < 2.4 { returnedPill(r) }
-                        if m.chromeActive && !m.gateActive { chromePill(t).padding(.top, m.controlActive ? 8 : 0) }
-                        else if let r = m.chromeReturnedAt, Date().timeIntervalSince(r) < 2.4 { chromeReturnedPill(r) }
-                        if m.appActive && !m.gateActive { appPill(t).padding(.top, m.controlActive || m.chromeActive ? 8 : 0) }
-                        else if let r = m.appReturnedAt, Date().timeIntervalSince(r) < 2.4 { appReturnedPill(r) }
-                        Spacer()
-                    }
-                    .padding(.top, 34)
                     VStack(alignment: .trailing, spacing: 10) {
                         ForEach(m.toasts) { toastView($0, t) }
                         Spacer()
@@ -97,10 +108,10 @@ struct OverlayRootView: View {
         } else if m.controlActive {
             let p = 0.5 + 0.5 * sin(t * (m.controlExecuting ? 6 : 2.4))
             glow(HUDColor.red, intensity: m.controlExecuting ? 0.7 + 0.3 * p : 0.32 + 0.25 * p, width: m.controlExecuting ? 8 : 5)
-        } else if m.chromeActive {
+        } else if m.chromeActive && here(m.chromeDisplays) {
             let p = 0.5 + 0.5 * sin(t * (m.chromeArming ? 10 : m.chromeExecuting ? 4 : 2))
             glow(m.chromeArming ? HUDColor.amber : HUDColor.violet, intensity: m.chromeArming ? 0.6 + 0.4 * p : 0.28 + 0.22 * p, width: m.chromeArming ? 8 : 4)
-        } else if m.appActive {
+        } else if m.appActive && here(m.appDisplays) {
             let p = 0.5 + 0.5 * sin(t * (m.appArming ? 10 : m.appExecuting ? 4 : 2))
             glow(m.appArming ? HUDColor.amber : HUDColor.cyan, intensity: m.appArming ? 0.6 + 0.4 * p : 0.3 + 0.22 * p, width: m.appArming ? 8 : 4)
         } else if let r = m.returnedAt {
@@ -366,7 +377,8 @@ final class OverlayController {
             w.ignoresMouseEvents = true
             w.sharingType = .none            // keep it out of Claude's screenshots where macOS allows
             w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            w.contentView = NSHostingView(rootView: OverlayRootView(m: model, showsBanners: screen == NSScreen.main || (NSScreen.main == nil && idx == 0)))
+            w.contentView = NSHostingView(rootView: OverlayRootView(m: model, showsBanners: screen == NSScreen.main || (NSScreen.main == nil && idx == 0),
+                                                                displayID: AppDisplays.id(of: screen)))
             w.setFrame(screen.frame, display: false)
             return w
         }
