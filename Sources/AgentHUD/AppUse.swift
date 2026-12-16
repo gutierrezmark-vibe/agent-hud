@@ -1,28 +1,11 @@
 import Foundation
 
-/// Claude working in one of the person's apps (Safari, Finder, …) without moving the mouse: Brio's safari-control
-/// `js` / `press` steps, AppleScript `tell application "…"` (inline or from a .applescript file), and scripts that do
-/// those things from inside (Camden's Web Modeler push, `push_wm.py`, opens its own Safari window and runs steps in it).
-/// No countdown (the mouse is never moved), but a heads-up: a cyan screen edge, a CLAUDE IS USING SAFARI pill, a spoken
-/// warning, and SAFARI IS YOURS when it lets go. The first action of a stint waits a moment (settings.appLead) so a
-/// window that pops up doesn't catch the person mid-typing.
-struct AppUseState {
-    var active = false
-    /// The app in use ("Safari"), "" when the script doesn't say.
-    var app = ""
-    var sessionId: String?
-    var since: Date?
-    var lastActivity = Date.distantPast
-    var inflight = 0
-    var label = ""
-    var detail = ""
-    /// Heads-up shown until this time before the first action of a stint runs.
-    var armingUntil: Date?
-    var returnedAt: Date?
-    var returnedApp = ""
-    /// How long the running actions may stay silent before they count as lost (scripts run for minutes).
-    var limit: Double = 90
-}
+// Claude working in one of the person's apps (Safari, Finder, Fusion …) without moving the mouse: Brio's safari-control
+// `js` / `press` steps, AppleScript `tell application "…"` (inline or from a .applescript file), the Fusion MCP tools, and
+// scripts that do those things from inside (Camden's Web Modeler push, `push_wm.py`, opens its own Safari window and runs
+// steps in it). No countdown (the mouse is never moved), but a heads-up: a cyan screen edge, a CLAUDE IS USING SAFARI
+// pill, a spoken warning, and SAFARI IS YOURS when it lets go. The first action of a stint waits a moment
+// (settings.appLead) so a window that pops up doesn't catch the person mid-typing. State: Monitor.appUse (a HeadsUp).
 
 /// What a shell command does to the screen or an app, when anything.
 struct ScreenHit {
@@ -103,7 +86,7 @@ enum ScreenScan {
     static let scriptExts: Set<String> = ["py", "sh", "bash", "zsh", "command", "js", "mjs", "cjs", "rb", "pl", "applescript", "scpt", "swift"]
 
     static func isInterpreter(_ base: String) -> Bool {
-        base.range(of: #"^(python[0-9.]*|bash|sh|zsh|node|ruby|perl|osascript|swift)$"#, options: .regularExpression) != nil
+        base.range(of: #"^(python[0-9.]*|bash|sh|zsh|node|ruby|perl|swift)$"#, options: .regularExpression) != nil
     }
 
     /// A segment without leading VAR=value words and wrappers (env, caffeinate -i, …).
@@ -294,29 +277,16 @@ extension Monitor {
         appUse.label = label
         appUse.detail = detail
         appUse.limit = starting ? limit : max(appUse.limit, limit)
-        let lead = settings.appLead
-        guard starting, lead > 0, replay == nil else { return false }
-        appUse.armingUntil = now.addingTimeInterval(lead)
-        DispatchQueue.main.asyncAfter(deadline: .now() + lead) { [weak self] in
-            self?.appUse.armingUntil = nil
-            respond("")
-            self?.notifyChanged()
-        }
-        return true
+        return starting && holdFirst(\.appUse, lead: settings.appLead, respond: respond)
     }
 
-    func appActionDone() {
-        guard appUse.active else { return }
-        appUse.inflight = max(0, appUse.inflight - 1)
-        appUse.lastActivity = Date()
-    }
+    func appActionDone() { if appUse.active { appUse.actionDone() } }
 
     func beginAppUse(_ s: Session, app: String, _ label: String, _ detail: String, limit: Double) {
         let again = appUse.returnedApp == app && (appUse.returnedAt.map { Date().timeIntervalSince($0) < 60 } ?? false)
         appUse.active = true
         appUse.app = app
         appUse.sessionId = s.id
-        appUse.since = Date()
         appUse.lastActivity = Date()
         appUse.limit = limit
         sound("Tink")
@@ -343,7 +313,7 @@ extension Monitor {
         }
         sound("Pop")
         speak("\(app.isEmpty ? "Your app" : app) is yours again.", "screen")
-        notifyChanged()
+        changed()
     }
 
     /// Called every tick: ends finished or quiet stints.
@@ -362,15 +332,12 @@ extension Monitor {
     var appTitle: String {
         guard appUse.active else { return "" }
         let name = appUse.app.isEmpty ? "AN APP" : appUse.app.uppercased()
-        return appUse.armingUntil.map({ $0 > Date() }) == true ? "CLAUDE IS ABOUT TO USE \(name)" : "CLAUDE IS USING \(name)"
+        return appUse.arming ? "CLAUDE IS ABOUT TO USE \(name)" : "CLAUDE IS USING \(name)"
     }
 
     var appSnapshot: [String: Any] {
-        ["active": appUse.active, "app": appUse.app, "executing": appUse.inflight > 0, "title": appTitle,
-         "arming": appUse.armingUntil.map { $0 > Date() } ?? false,
-         "since": appUse.since.map(ms) ?? 0, "lastActivity": ms(appUse.lastActivity), "label": appUse.label, "detail": appUse.detail,
-         "session": appUse.sessionId.flatMap { sessions[$0]?.name } ?? "",
-         "returnedAt": appUse.returnedAt.map(ms) ?? 0, "returnedApp": appUse.returnedApp, "warn": settings.appWarn]
+        ["active": appUse.active, "app": appUse.app, "title": appTitle, "arming": appUse.arming, "label": appUse.label,
+         "detail": appUse.detail, "session": appUse.sessionId.flatMap { sessions[$0]?.name } ?? ""]
     }
 }
 
@@ -381,37 +348,24 @@ extension Monitor {
 enum Fusion {
     /// The name macOS gives the running app (matches its windows for the per-display heads-up).
     static let app = "Autodesk Fusion"
-    static let marker = "__fusion_mcp_"
     /// fusion_mcp_read queries that only read docs or account data, not the open design.
     static let quietReads: Set<String> = ["apiDocumentation", "licensing", "projects"]
 
     /// "execute", "read", "update" … for a Fusion MCP tool, nil for anything else.
     static func op(_ tool: String) -> String? {
-        guard tool.hasPrefix("mcp__"), let r = tool.range(of: marker, options: .backwards) else { return nil }
+        guard tool.hasPrefix("mcp__"), let r = tool.range(of: "__fusion_mcp_", options: .backwards) else { return nil }
         return String(tool[r.upperBound...])
     }
 
-    static func screen(_ op: String, _ input: [String: Any]) -> ScreenHit {
-        let q = input["queryType"] as? String ?? ""
-        if op == "read", quietReads.contains(q) { return ScreenHit(kind: .mcp, note: q) }
-        // A script can run for minutes with no other hook event: give it the long limit, not the 90 s for a click.
-        return ScreenHit(kind: .appControl, note: note(op, input), app: app, script: op == "execute")
-    }
-
-    static func note(_ op: String, _ i: [String: Any]) -> String {
+    static func screen(_ op: String, _ i: [String: Any]) -> ScreenHit {
+        if op == "read", quietReads.contains(i["queryType"] as? String ?? "") { return ScreenHit(kind: .mcp, note: "") }
+        // What it does: "Fusion script (read-only)", "Fusion screenshot", "Fusion undo" …
         let obj = i["object"] as? [String: Any] ?? [:]
-        switch op {
-        case "execute":
-            let ft = i["featureType"] as? String ?? "script"
-            let ro = (obj["readOnly"] as? Bool ?? i["readOnly"] as? Bool) == true
-            let what = ft == "script" ? "Fusion script" : "Fusion \(ft)" + ((obj["operation"] as? String).map { " \($0)" } ?? "")
-            return what + (ro ? " (read-only)" : "")
-        case "read":
-            let q = i["queryType"] as? String ?? "query"
-            return "Fusion \(q)" + ((i["operation"] as? String).map { " \($0)" } ?? "")
-        case "update": return "Fusion " + (i["operation"] as? String ?? (i["updateType"] as? String) ?? "update")
-        default: return "Fusion \(op)"
-        }
+        let what = ["featureType", "queryType", "operation", "updateType"].compactMap { (i[$0] ?? obj[$0]) as? String }
+        let ro = (obj["readOnly"] ?? i["readOnly"]) as? Bool == true
+        // A script can run for minutes with no other hook event: give it the long limit, not the 90 s for a click.
+        return ScreenHit(kind: .appControl, note: "Fusion " + (what.isEmpty ? op : what.joined(separator: " ")) + (ro ? " (read-only)" : ""),
+                         app: app, script: op == "execute")
     }
 
     /// A script's text talks to the Fusion MCP server.

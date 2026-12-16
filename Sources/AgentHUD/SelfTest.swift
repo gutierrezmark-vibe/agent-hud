@@ -124,14 +124,14 @@ enum SelfTest {
         try? fm.createDirectory(atPath: tools, withIntermediateDirectories: true)
         func steps(_ list: [String]) { fm.createFile(atPath: tools + "/action.json", contents: try! JSONSerialization.data(withJSONObject: list.map { ["do": $0] })) }
         let cmd = "\"" + tools + "/safari-control\""
-        steps(["activate", "click"]);  check(ToolKind.classify("Bash", input: ["command": cmd]).kind == .takeover, "safari-control click = takes the screen")
-        steps(["type"]);               check(ToolKind.classify("Bash", input: ["command": cmd]).kind == .takeover, "safari-control type = takes the screen")
-        steps(["read", "status"]);     check(ToolKind.classify("Bash", input: ["command": cmd]).kind == .observe, "safari-control read = only watching")
-        steps(["js"]);                 check(ToolKind.classify("Bash", input: ["command": cmd]).kind == .appControl, "safari-control js = operating Safari, no mouse")
-        check(ToolKind.classify("Bash", input: ["command": "screencapture -x -o -l 123 /tmp/a.png"]).kind == .observe, "screencapture = watching")
-        check(ToolKind.classify("Bash", input: ["command": "osascript -e 'tell application \"System Events\" to keystroke \"a\"'"]).kind == .takeover, "System Events keystroke = takes the screen")
-        check(ToolKind.classify("Bash", input: ["command": "osascript -e 'tell application \"Safari\" to get URL of front document'"]).kind == .appControl, "Safari AppleScript = operating app")
-        check(ToolKind.classify("Bash", input: ["command": "git status"]).kind == .shell, "ordinary command stays a command")
+        steps(["activate", "click"]);  check(ToolKind.screen("Bash", input: ["command": cmd]).kind == .takeover, "safari-control click = takes the screen")
+        steps(["type"]);               check(ToolKind.screen("Bash", input: ["command": cmd]).kind == .takeover, "safari-control type = takes the screen")
+        steps(["read", "status"]);     check(ToolKind.screen("Bash", input: ["command": cmd]).kind == .observe, "safari-control read = only watching")
+        steps(["js"]);                 check(ToolKind.screen("Bash", input: ["command": cmd]).kind == .appControl, "safari-control js = operating Safari, no mouse")
+        check(ToolKind.screen("Bash", input: ["command": "screencapture -x -o -l 123 /tmp/a.png"]).kind == .observe, "screencapture = watching")
+        check(ToolKind.screen("Bash", input: ["command": "osascript -e 'tell application \"System Events\" to keystroke \"a\"'"]).kind == .takeover, "System Events keystroke = takes the screen")
+        check(ToolKind.screen("Bash", input: ["command": "osascript -e 'tell application \"Safari\" to get URL of front document'"]).kind == .appControl, "Safari AppleScript = operating app")
+        check(ToolKind.screen("Bash", input: ["command": "git status"]).kind == .shell, "ordinary command stays a command")
         if m.settings.gateEnabled {
             steps(["click"])
             var answer: String?
@@ -169,14 +169,14 @@ enum SelfTest {
 
         // 11. Claude in Chrome: Claude Code's Chrome tools, and the extension's own side panel (debugging bar).
         let cc = ToolKind.chromePrefix
-        check(ToolKind.classify(cc + "computer", input: ["action": "left_click"]).kind == .chrome, "Chrome click = using Chrome")
-        check(ToolKind.classify(cc + "computer", input: ["action": "screenshot"]).kind == .browser, "Chrome screenshot = only browsing")
-        check(ToolKind.classify(cc + "read_page", input: [:]).kind == .browser, "Chrome read_page = only browsing")
-        check(ToolKind.classify(cc + "browser_batch", input: ["actions": [["name": "computer", "input": ["action": "screenshot"]]]]).kind == .browser,
+        check(ToolKind.screen(cc + "computer", input: ["action": "left_click"]).kind == .chrome, "Chrome click = using Chrome")
+        check(ToolKind.screen(cc + "computer", input: ["action": "screenshot"]).kind == .browser, "Chrome screenshot = only browsing")
+        check(ToolKind.screen(cc + "read_page", input: [:]).kind == .browser, "Chrome read_page = only browsing")
+        check(ToolKind.screen(cc + "browser_batch", input: ["actions": [["name": "computer", "input": ["action": "screenshot"]]]]).kind == .browser,
               "Chrome batch of screenshots = only browsing")
-        check(ToolKind.classify(cc + "browser_batch", input: ["actions": [["name": "computer", "input": ["action": "type", "text": "hi"]]]]).kind == .chrome,
+        check(ToolKind.screen(cc + "browser_batch", input: ["actions": [["name": "computer", "input": ["action": "type", "text": "hi"]]]]).kind == .chrome,
               "Chrome batch that types = using Chrome")
-        check(ToolKind.classify("mcp__Claude_Browser__computer", input: ["action": "left_click"]).kind == .browser, "built-in browser pane stays browsing")
+        check(ToolKind.screen("mcp__Claude_Browser__computer", input: ["action": "left_click"]).kind == .browser, "built-in browser pane stays browsing")
         check(ChromeBar.matches("\u{201C}Claude\u{201D} started debugging this browser"), "debugging bar text recognised")
         var first: String?
         ev(m, "UserPromptSubmit", "chat-4", ["prompt": "list it on ebay"])
@@ -199,11 +199,8 @@ enum SelfTest {
         m.chromeBar = true
         _ = m.chromeTick(Date())
         check(m.sessions[Monitor.chromeSid] == nil, "debugging bar from Claude Code's own Chrome use is not the side panel")
-        var third: String?
-        m.ingest(["hook_event_name": "PreToolUse", "session_id": "chat-4", "cwd": "/Users/test/p", "tool_name": cc + "form_input", "tool_use_id": "c3",
-                  "tool_input": ["value": "x"]]) { third = $0 }
+        ev(m, "PreToolUse", "chat-4", ["cwd": "/Users/test/p", "tool_name": cc + "form_input", "tool_use_id": "c3", "tool_input": ["value": "x"]])
         ev(m, "PostToolUse", "chat-4", ["tool_name": cc + "form_input", "tool_use_id": "c3", "tool_input": [:]])
-        _ = third
         _ = m.chromeTick(Date().addingTimeInterval(m.settings.chromeHold + 1))
         check(!m.chrome.active, "Chrome stint ends after a quiet spell")
         if m.settings.chromeWatch {
@@ -256,18 +253,18 @@ enum SelfTest {
         check(ph.kind == .appControl && ph.app == "Safari" && ph.script, "Camden's push script = using Safari (\(ph.note))")
         check(ToolKind.screen("Bash", input: ["command": "/usr/bin/python3 push_wm.py"], cwd: wm).app == "Safari", "script found from the chat's folder")
         check(ToolKind.screen("Bash", input: ["command": "osascript \"\(wm)/open_own.applescript\" https://x"]).app == "Safari", "osascript file.applescript = using Safari")
-        check(ToolKind.classify("Bash", input: ["command": "python3 \"\(wm)/typer.py\""]).kind == .takeover, "script that types keys = takes the screen")
-        check(ToolKind.classify("Bash", input: ["command": "/usr/bin/python3 \"\(wm)/plain.py\""]).kind == .shell, "ordinary script stays a command")
-        check(ToolKind.classify("Bash", input: ["command": "cd \"\(wm)\" && cat push_wm.py && git add push_wm.py"]).kind == .shell, "reading a script doesn't run it")
-        check(ToolKind.classify("Bash", input: ["command": "grep -rn -E \"safari-control|osascript|tell application\" ."]).kind == .shell, "searching for the words isn't using Safari")
+        check(ToolKind.screen("Bash", input: ["command": "python3 \"\(wm)/typer.py\""]).kind == .takeover, "script that types keys = takes the screen")
+        check(ToolKind.screen("Bash", input: ["command": "/usr/bin/python3 \"\(wm)/plain.py\""]).kind == .shell, "ordinary script stays a command")
+        check(ToolKind.screen("Bash", input: ["command": "cd \"\(wm)\" && cat push_wm.py && git add push_wm.py"]).kind == .shell, "reading a script doesn't run it")
+        check(ToolKind.screen("Bash", input: ["command": "grep -rn -E \"safari-control|osascript|tell application\" ."]).kind == .shell, "searching for the words isn't using Safari")
         check(ToolKind.screen("Bash", input: ["command": "cd \"\(wm)\" && osascript \"$PWD/open_own.applescript\" u"]).app == "Safari", "$PWD in the path is filled in")
         check(ToolKind.screen("Bash", input: ["command": "D=\"\(wm)\" && osascript \"$D/open_own.applescript\" u"]).app == "Safari", "a variable set earlier is filled in")
-        check(ToolKind.classify("Bash", input: ["command": "cat > notes.md <<'EOF'\nosascript -e 'tell application \"Safari\" to activate'\n\(tools)/safari-control\nEOF\nls"]).kind == .shell,
+        check(ToolKind.screen("Bash", input: ["command": "cat > notes.md <<'EOF'\nosascript -e 'tell application \"Safari\" to activate'\n\(tools)/safari-control\nEOF\nls"]).kind == .shell,
               "text written into a file (here-document) isn't run")
         check(ToolKind.screen("Bash", input: ["command": "cat > a.js <<'EOF'\nx\nEOF\nosascript -e 'tell application \"Safari\" to activate'"]).app == "Safari",
               "the command after a here-document is still seen")
         steps(["js"])
-        check(ToolKind.classify("Bash", input: ["command": "zsh -c '\(cmd)'"]).kind == .appControl, "safari-control inside zsh -c still seen")
+        check(ToolKind.screen("Bash", input: ["command": "zsh -c '\(cmd)'"]).kind == .appControl, "safari-control inside zsh -c still seen")
         var held: String?
         ev(m, "UserPromptSubmit", "chat-5", ["prompt": "push the flow"])
         m.ingest(["hook_event_name": "PreToolUse", "session_id": "chat-5", "cwd": wm, "tool_name": "Bash", "tool_use_id": "p1",
@@ -310,7 +307,7 @@ enum SelfTest {
         check(ToolKind.screen("mcp__fusion__fusion_mcp_update", input: ["operation": "undo"]).app == Fusion.app, "Fusion undo, other prefix = using Fusion")
         check(ToolKind.screen(fx + "read", input: ["queryType": "screenshot"]).kind == .appControl, "Fusion screenshot = using Fusion")
         check(ToolKind.screen(fx + "read", input: ["queryType": "apiDocumentation", "searchPattern": "x"]).kind == .mcp, "Fusion API docs lookup = not using Fusion")
-        check(ToolKind.classify("mcp__other__fusion_notes", input: [:]).kind == .mcp, "other MCP tools stay MCP")
+        check(ToolKind.screen("mcp__other__fusion_notes", input: [:]).kind == .mcp, "other MCP tools stay MCP")
         fm.createFile(atPath: wm + "/fusion_mcp_bridge.py", contents: Data("""
             URL = "http://127.0.0.1:27182/mcp"
             def call(name, args): pass
@@ -318,7 +315,7 @@ enum SelfTest {
         fm.createFile(atPath: wm + "/run_pipeline.sh", contents: Data("python3 -I scripts/fusion_mcp_bridge.py exec export.py\n".utf8))
         let br = ToolKind.screen("Bash", input: ["command": "cd \"\(wm)\" && python3 -I fusion_mcp_bridge.py exec build.py"])
         check(br.kind == .appControl && br.app == Fusion.app && br.script, "bridge exec = using Fusion (\(br.note))")
-        check(ToolKind.classify("Bash", input: ["command": "python3 -I \"\(wm)/fusion_mcp_bridge.py\" read '{\"queryType\":\"apiDocumentation\",\"searchPattern\":\"^addTangent$\"}'"]).kind == .shell,
+        check(ToolKind.screen("Bash", input: ["command": "python3 -I \"\(wm)/fusion_mcp_bridge.py\" read '{\"queryType\":\"apiDocumentation\",\"searchPattern\":\"^addTangent$\"}'"]).kind == .shell,
               "bridge docs lookup = not using Fusion")
         check(ToolKind.screen("Bash", input: ["command": "\"\(wm)/run_pipeline.sh\""]).app == Fusion.app, "pipeline that calls the bridge = using Fusion")
         if m.settings.appWarn {
@@ -334,6 +331,12 @@ enum SelfTest {
             _ = m.appUseTick(Date())
             check(!m.appUse.active && m.appUse.returnedApp == Fusion.app, "reply finished = Fusion is yours again")
         }
+        m.beginControl(m.session("chat-6"), "computer·left_click", "")
+        let posted = m.control.lastPost
+        ev(m, "PreToolUse", "chat-6", ["tool_name": fx + "update", "tool_use_id": "f2", "tool_input": ["operation": "undo"]])
+        ev(m, "PostToolUse", "chat-6", ["tool_name": fx + "update", "tool_use_id": "f2"])
+        check(m.control.inflight == 1 && m.control.lastPost == posted, "an app action finishing leaves the screen takeover's count and timing alone")
+        m.endControl()
 
         print("\(count - failures)/\(count) passed")
         try? fm.removeItem(atPath: root)

@@ -73,6 +73,8 @@ client's prefix) and scripts that call its server on `127.0.0.1:27182` (`fusion_
 scripts that use it) show **CLAUDE IS USING AUTODESK FUSION**, and a long Fusion script keeps the warning up while it
 runs. API-documentation, licensing and project-list lookups don't touch the open design and don't warn.
 `AgentHUD --classify "<command>" [folder]` prints what the guard makes of a command, handy when a warning seems missing.
+`AgentHUD --render-overlay <folder>` and `AgentHUD --render-hud <file.png>` draw the overlay states and the HUD page to PNGs
+(no screen recording needed), for checking a UI change.
 The overlay is excluded from screen capture, so Claude's screenshots don't see it.
 
 ## Claude in Chrome

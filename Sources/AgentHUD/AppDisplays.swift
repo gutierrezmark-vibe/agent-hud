@@ -5,9 +5,10 @@ import CoreGraphics
 /// that app on, not every display. Window positions and owners come from the window server: no Screen Recording or
 /// Accessibility permission is needed for those (only window titles would need it, and they aren't read).
 enum AppDisplays {
-    /// Display ids showing a normal window of the app (by name, e.g. "Safari", or bundle ids). Empty = not found
-    /// (app not running, its windows on another Space or minimised): the caller then lights every display.
-    static func of(app: String, bundleIds: [String] = []) -> Set<CGDirectDisplayID> {
+    /// Display ids showing a normal window of the app (by name, e.g. "Safari"; Safari and Chrome also by bundle id).
+    /// Empty = not found (app not running, its windows on another Space or minimised): the caller then lights every display.
+    static func of(app: String) -> Set<CGDirectDisplayID> {
+        let bundleIds = app == "Safari" ? ["com.apple.Safari"] : app == "Google Chrome" ? ChromeBar.bundleIds : []
         let pids = Set(NSWorkspace.shared.runningApplications.filter { a in
             (!app.isEmpty && (a.localizedName == app || a.bundleURL?.deletingPathExtension().lastPathComponent == app))
                 || bundleIds.contains(a.bundleIdentifier ?? "")

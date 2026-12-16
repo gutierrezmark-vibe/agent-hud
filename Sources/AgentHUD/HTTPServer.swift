@@ -6,7 +6,6 @@ import Network
 struct HTTPRequest {
     let method: String
     let path: String
-    let query: [String: String]
     let headers: [String: String]   // lower-cased keys
     let body: Data
 }
@@ -20,11 +19,9 @@ final class HTTPClient {
 
     init(conn: NWConnection) { self.conn = conn }
 
-    func respond(_ status: Int, _ type: String = "text/plain; charset=utf-8", _ body: Data = Data(), headers: [String: String] = [:]) {
+    func respond(_ status: Int, _ type: String = "text/plain; charset=utf-8", _ body: Data = Data()) {
         let reason = [200: "OK", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed"][status] ?? "OK"
-        var head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n"
-        for (k, v) in headers { head += "\(k): \(v)\r\n" }
-        head += "\r\n"
+        let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         var out = Data(head.utf8); out.append(body)
         conn.send(content: out, completion: .contentProcessed { [weak self] _ in self?.conn.cancel() })
     }
@@ -75,10 +72,7 @@ final class HTTPClient {
         guard buffer.count - (bodyStart - buffer.startIndex) >= len else { return nil }
         let body = buffer.subdata(in: bodyStart..<(bodyStart + len))
         let target = String(reqLine[1])
-        let comps = URLComponents(string: "http://x" + target)
-        var q: [String: String] = [:]
-        comps?.queryItems?.forEach { q[$0.name] = $0.value ?? "" }
-        return HTTPRequest(method: String(reqLine[0]), path: comps?.path ?? target, query: q, headers: headers, body: body)
+        return HTTPRequest(method: String(reqLine[0]), path: URLComponents(string: "http://x" + target)?.path ?? target, headers: headers, body: body)
     }
 }
 

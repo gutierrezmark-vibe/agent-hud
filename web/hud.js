@@ -704,12 +704,10 @@ function renderMix() {
   const tot = {};
   for (const s of snap?.sessions ?? []) for (const [k, v] of Object.entries(s.kinds || {})) tot[k] = (tot[k] || 0) + v;
   const rows = Object.entries(tot).sort((a, b) => b[1] - a[1]).slice(0, 5);
-  const sum = rows.reduce((a, [, v]) => a + v, 0);
   const max = Math.max(1, ...rows.map(([, v]) => v));
   $('toolTotal').textContent = `${Object.values(tot).reduce((a, b) => a + b, 0)} calls`;
   setHTML($('mix'), rows.length ? rows.map(([k, v]) => `<div class="mb"><span>${k.toUpperCase()}</span><span class="bar"><i style="width:${(v / max) * 100}%;background:${KIND[k] ?? KIND.other};box-shadow:0 0 8px ${KIND[k] ?? KIND.other}"></i></span><span class="n">${v}</span></div>`).join('')
     : '<div class="empty" style="padding:6px 0">No tool calls yet.</div>');
-  void sum;
 }
 
 function renderScreen() {

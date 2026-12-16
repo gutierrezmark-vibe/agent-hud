@@ -9,7 +9,6 @@ final class Voice: NSObject, AVAudioPlayerDelegate {
 
     static let ttsPort = 47824
     static let dir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".claude/agent-hud/tts")
-    static let categories = ["screen", "needs", "done", "summary", "errors", "agents"]
     static let defaultCategories: [String: Bool] = ["screen": true, "needs": true, "done": true, "summary": false, "errors": true, "agents": false]
 
     private let d = UserDefaults.standard

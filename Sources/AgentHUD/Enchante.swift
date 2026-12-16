@@ -45,7 +45,7 @@ extension Monitor {
                 dirty = true
             }
         }
-        if dirty { notifyChanged() }
+        if dirty { changed() }
     }
 
     /// Reads new lines. On first sight only the last part of the file is read, to learn the chat's current state and show
@@ -150,8 +150,7 @@ extension Monitor {
             } else if let blocks = m["content"] as? [[String: Any]] {
                 for b in blocks where b["type"] as? String == "tool_result" {
                     if let id = b["tool_use_id"] as? String, let t = s.inflight.removeValue(forKey: id),
-                       live, t.kind == .takeover || t.kind == .appControl { screenActionDone(); if t.kind == .appControl { appActionDone() } }
-                    if b["is_error"] as? Bool == true { s.errorCount += 1 }
+                       live { if t.kind == .takeover { screenActionDone() } else if t.kind == .appControl { appActionDone() } }
                 }
                 if s.inflight.isEmpty, ![.done, .ended].contains(s.phase) { s.setPhase(.thinking) }
                 s.recompute()
@@ -159,7 +158,7 @@ extension Monitor {
         case "assistant":
             let m = d["message"] as? [String: Any] ?? [:]
             let stop = d["stop_reason"] as? String ?? (m["stop_reason"] as? String ?? "")
-            if let u = usageTokens(d) { s.tokens = u.tokens; s.tokensModel = u.model; s.tokensAt = Date() }
+            if let n = usageTokens(d) { s.setTokens(n) }
             // An "interrupted" record repeats older content: only its meaning (the reply stopped) counts.
             if stop != "interrupted", let blocks = m["content"] as? [[String: Any]] {
                 for b in blocks {
@@ -198,7 +197,7 @@ extension Monitor {
                 s.inflight.removeAll(); s.waitReason = ""
                 s.setPhase(.done)
                 push(s, nil, "DONE", "stop", "Turn complete", "", at: at)
-                if live { onSpeakDone(s) }
+                if live { speak("\(spoken(s.name)) is done.", "done") }
             case "interrupted":
                 s.inflight.removeAll()
                 s.setPhase(.done)

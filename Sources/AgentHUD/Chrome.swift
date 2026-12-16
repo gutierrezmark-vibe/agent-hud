@@ -11,20 +11,7 @@ import Foundation
 ///    shows its "“Claude” started debugging this browser" bar (it lingers ~25 s after the last action): used when the
 ///    panel can't be read.
 /// Chrome actions don't move the real mouse (they go to the tab through the debugger), so there is no countdown gate:
-/// the HUD warns, shows a pill and a violet edge, and says when Chrome is free again.
-struct ChromeState {
-    var active = false
-    /// The chat driving Chrome (a Claude Code session id, or Monitor.chromeSid for the extension's side panel).
-    var sessionId: String?
-    var since: Date?
-    var lastActivity = Date.distantPast
-    var inflight = 0
-    var label = ""
-    var detail = ""
-    /// Heads-up shown until this time before the first action of a stint runs.
-    var armingUntil: Date?
-    var returnedAt: Date?
-}
+/// the HUD warns, shows a pill and a violet edge, and says when Chrome is free again. State: Monitor.chrome (a HeadsUp).
 
 extension ToolKind {
     static let chromePrefix = "mcp__claude-in-chrome__"
@@ -160,27 +147,26 @@ extension Monitor {
         chrome.lastActivity = now
         chrome.label = label
         chrome.detail = detail
-        let lead = settings.chromeLead
-        guard starting, lead > 0, replay == nil else { return false }
-        chrome.armingUntil = now.addingTimeInterval(lead)
-        DispatchQueue.main.asyncAfter(deadline: .now() + lead) { [weak self] in
-            self?.chrome.armingUntil = nil
-            respond("")
-            self?.notifyChanged()
-        }
-        return true
+        return starting && holdFirst(\.chrome, lead: settings.chromeLead, respond: respond)
     }
 
-    func chromeActionDone() {
-        chrome.inflight = max(0, chrome.inflight - 1)
-        chrome.lastActivity = Date()
+    /// Holds the hook's reply back for `lead` seconds while the heads-up shows (first action of a stint).
+    /// Returns true when it does.
+    func holdFirst(_ h: ReferenceWritableKeyPath<Monitor, HeadsUp>, lead: Double, respond: @escaping (String) -> Void) -> Bool {
+        guard lead > 0, replay == nil else { return false }
+        self[keyPath: h].armingUntil = Date().addingTimeInterval(lead)
+        DispatchQueue.main.asyncAfter(deadline: .now() + lead) { [weak self] in
+            self?[keyPath: h].armingUntil = nil
+            respond("")
+            self?.changed()
+        }
+        return true
     }
 
     func beginChrome(_ s: Session, _ label: String, _ detail: String, fromHook: Bool, acting: Bool = true) {
         let was = chrome.active
         chrome.active = true
         chrome.sessionId = s.id
-        chrome.since = Date()
         chrome.lastActivity = Date()
         chrome.label = label
         chrome.detail = detail
@@ -218,7 +204,7 @@ extension Monitor {
         }
         sound("Pop")
         speak("Chrome is yours again.", "screen")
-        notifyChanged()
+        changed()
     }
 
     /// The side-panel stand-in chat, created on first sight.
@@ -288,7 +274,7 @@ extension Monitor {
                     if r.bar != self.chromeBar || r != self.chromePanel {
                         self.chromeBar = r.bar
                         self.chromePanel = r
-                        self.notifyChanged()
+                        self.changed()
                     }
                     poll()
                 }
@@ -300,18 +286,14 @@ extension Monitor {
     /// What the pill and HUD panel say.
     var chromeTitle: String {
         guard chrome.active else { return "" }
-        if chrome.armingUntil.map({ $0 > Date() }) == true {
+        if chrome.arming {
             return chrome.sessionId == Self.chromeSid ? "CLAUDE IN CHROME IS STARTING" : "CLAUDE IS ABOUT TO USE CHROME"
         }
         return "CLAUDE IS USING CHROME"
     }
 
     var chromeSnapshot: [String: Any] {
-        ["active": chrome.active, "executing": chrome.inflight > 0 || chrome.sessionId == Self.chromeSid, "title": chromeTitle,
-         "panel": ["seen": chromePanel.panelSeen, "responding": chromePanel.responding, "tool": chromePanel.tool],
-         "arming": chrome.armingUntil.map { $0 > Date() } ?? false,
-         "since": chrome.since.map(ms) ?? 0, "lastActivity": ms(chrome.lastActivity), "label": chrome.label, "detail": chrome.detail,
-         "session": chrome.sessionId.flatMap { sessions[$0]?.name } ?? "", "extension": chrome.sessionId == Self.chromeSid,
-         "returnedAt": chrome.returnedAt.map(ms) ?? 0, "bar": chromeBar, "watch": settings.chromeWatch, "trusted": ChromeBar.trusted]
+        ["active": chrome.active, "title": chromeTitle, "arming": chrome.arming, "label": chrome.label, "detail": chrome.detail,
+         "session": chrome.sessionId.flatMap { sessions[$0]?.name } ?? "", "extension": chrome.sessionId == Self.chromeSid]
     }
 }

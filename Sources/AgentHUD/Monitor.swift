@@ -62,7 +62,7 @@ enum ToolKind: String {
             case "app_click", "app_type", "app_key", "app_scroll", "app_drag", "app_menu", "app_batch", "write_clipboard":
                 return .appControl
             default:
-                // computer_batch, clicks, typing, keys, scroll, request_full_control, open_application,
+                // computer_batch, clicks, typing, keys, scroll, open_application,
                 // app_focus, switch_display, and anything new: assume it touches the screen.
                 return .takeover
             }
@@ -96,16 +96,9 @@ enum ToolKind: String {
         }
     }
 
-    var weight: Int { phase.priority }
-
-    /// Like classify(_:), but also looks inside shell commands: Brio has no computer-use tools, it drives the screen with
-    /// scripts (safari-control, screencapture, osascript, and scripts that run those). Returns the kind and a short note.
-    static func classify(_ name: String, input: [String: Any], cwd: String? = nil) -> (kind: ToolKind, note: String) {
-        let h = screen(name, input: input, cwd: cwd)
-        return (h.kind, h.note)
-    }
-
-    /// classify(_:input:) with the app it works in and whether a whole script drives it.
+    /// Like classify(_:), but also looks inside shell commands (Brio has no computer-use tools, it drives the screen with
+    /// scripts: safari-control, screencapture, osascript, and scripts that run those), with the app it works in and
+    /// whether a whole script drives it.
     static func screen(_ name: String, input: [String: Any], cwd: String? = nil) -> ScreenHit {
         if name.hasPrefix(chromePrefix) { return ScreenHit(kind: chromeKind(name, input), note: "") }
         if let op = Fusion.op(name) { return Fusion.screen(op, input) }
@@ -124,10 +117,6 @@ enum ToolKind: String {
     static let safariTouch: Set<String> = ["click", "doubleclick", "rightclick", "drag", "scroll", "type", "key", "activate"]
     /// Steps that act inside Safari without the mouse (accessibility press, JavaScript in a tab).
     static let safariApp: Set<String> = ["js", "press"]
-
-    static func screenCommand(_ c: String, cwd: String? = nil) -> (kind: ToolKind, note: String)? {
-        ScreenScan.command(c, cwd: cwd).map { ($0.kind, $0.note) }
-    }
 
     /// The steps safari-control is about to run, from the action.json next to it (nil when it can't be read).
     static func safariSteps(_ command: String) -> [String]? {
@@ -223,18 +212,15 @@ final class Session {
     let started = Date()
     var lastEvent = Date()
     var toolCount = 0
-    var errorCount = 0
     var lastPrompt = ""
     var lastMessage = ""
     var waitReason = ""
-    var permissionMode = ""
     var agents: [String: AgentInfo] = [:]
     var agentOrder: [String] = []
     var pendingAgentDescs: [String] = []
     var kindCounts: [String: Int] = [:]
     var history: [(Date, Phase)] = []
     var endedAt: Date?
-    var effort = ""
     var lastPromptAt: Date?
     var lastNarration = ""
     var narrationAt: Date?
@@ -246,8 +232,8 @@ final class Session {
     var usageAt: Date?
     /// Tokens in context after the latest reply (input + cache read + cache write + output), read from the transcript.
     var tokens = 0
-    var tokensModel = ""
     var tokensAt: Date?
+    func setTokens(_ n: Int) { tokens = n; tokensAt = Date() }
     /// The chat's own title: a saved custom title, else the start of its first message (what the chat app's sidebar shows).
     var chatTitle = ""
     /// Background commands this chat started (Bash run_in_background).
@@ -310,7 +296,7 @@ final class Session {
     }
 
     /// Most significant tool in flight decides what we show.
-    var topInflight: Inflight? { inflight.values.max { $0.kind.weight < $1.kind.weight || ($0.kind.weight == $1.kind.weight && $0.start < $1.start) } }
+    var topInflight: Inflight? { inflight.values.max { ($0.kind.phase.priority, $0.start) < ($1.kind.phase.priority, $1.start) } }
 
     func recompute() {
         if let t = topInflight {
@@ -323,7 +309,6 @@ final class Session {
 }
 
 final class Gate {
-    let id: Int
     let sessionId: String
     let toolUseId: String
     let label: String
@@ -334,22 +319,34 @@ final class Gate {
     var userBusy = false
     var spokeBusy = false
     var respond: ((String) -> Void)?
-    init(id: Int, sessionId: String, toolUseId: String, label: String, detail: String, full: Double, respond: @escaping (String) -> Void) {
-        self.id = id; self.sessionId = sessionId; self.toolUseId = toolUseId; self.label = label; self.detail = detail
+    init(sessionId: String, toolUseId: String, label: String, detail: String, full: Double, respond: @escaping (String) -> Void) {
+        self.sessionId = sessionId; self.toolUseId = toolUseId; self.label = label; self.detail = detail
         self.full = full; self.remaining = full; self.respond = respond
     }
 }
 
-struct ControlState {
+/// One heads-up's state: Claude holding the screen (control), using Chrome, or using another app.
+struct HeadsUp {
     var active = false
+    /// The chat acting (for Chrome, Monitor.chromeSid when it's the extension's side panel).
     var sessionId: String?
-    var since: Date?
     var lastActivity = Date.distantPast
-    var lastPost = Date.distantPast
     var inflight = 0
     var label = ""
     var detail = ""
+    /// Chrome and apps: heads-up shown until this time before the first action of a stint runs.
+    var armingUntil: Date?
     var returnedAt: Date?
+    /// Screen control: when Claude's last screen action reported back (input after that came from the person).
+    var lastPost = Date.distantPast
+    /// Apps: the app in use ("Safari", "" when unknown), the one last handed back, and how long running actions may
+    /// stay silent before they count as lost (scripts run for minutes).
+    var app = ""
+    var returnedApp = ""
+    var limit: Double = 90
+
+    var arming: Bool { armingUntil.map { $0 > Date() } ?? false }
+    mutating func actionDone() { inflight = max(0, inflight - 1); lastActivity = Date() }
 }
 
 struct Settings {
@@ -415,17 +412,15 @@ func promptText(_ s: String) -> String {
 }
 
 /// Context size after one assistant reply: everything the model read (input + cache read + cache write) plus what it wrote.
-func usageTokens(_ d: [String: Any]) -> (tokens: Int, model: String)? {
-    guard let m = d["message"] as? [String: Any], let u = m["usage"] as? [String: Any] else { return nil }
-    let model = m["model"] as? String ?? ""
-    if model == "<synthetic>" { return nil }
+func usageTokens(_ d: [String: Any]) -> Int? {
+    guard let m = d["message"] as? [String: Any], let u = m["usage"] as? [String: Any], m["model"] as? String != "<synthetic>" else { return nil }
     let n = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
         .reduce(0) { $0 + ((u[$1] as? NSNumber)?.intValue ?? 0) }
-    return n > 0 ? (n, model) : nil
+    return n > 0 ? n : nil
 }
 
 /// The latest main-chat reply's usage, read from the last few MB of a transcript.
-func transcriptLastUsage(_ path: String) -> (tokens: Int, model: String)? {
+func transcriptLastUsage(_ path: String) -> Int? {
     guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
     defer { try? fh.close() }
     let size = (try? fh.seekToEnd()) ?? 0
@@ -453,11 +448,7 @@ func transcriptTitle(_ path: String) -> String {
         let b = data[r.upperBound...].firstIndex(of: 0x0A) ?? data.endIndex
         return data.subdata(in: a..<b)
     }
-    if let r = data.range(of: Data("\"customTitle\":\"".utf8), options: .backwards),
-       let o = try? JSONSerialization.jsonObject(with: line(around: r)) as? [String: Any],
-       let t = o["customTitle"] as? String, !t.trimmingCharacters(in: .whitespaces).isEmpty {
-        return oneLine(t, 80)
-    }
+    if let r = data.range(of: Data("\"customTitle\":\"".utf8), options: .backwards), let t = customTitle(line(around: r)) { return t }
     var start = data.startIndex, n = 0
     while start < data.endIndex, n < 600 {
         let end = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
@@ -478,14 +469,21 @@ func transcriptTitle(_ path: String) -> String {
     return ""
 }
 
+/// A saved custom title, when this transcript line holds one.
+func customTitle(_ line: Data) -> String? {
+    guard line.range(of: Data("\"customTitle\":\"".utf8)) != nil,
+          let o = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+          let t = o["customTitle"] as? String, !t.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+    return oneLine(t, 80)
+}
+
 /// Which app a Claude Code transcript came from, from its "entrypoint" field (first few hundred KB).
 func transcriptApp(_ path: String) -> String {
     guard let fh = FileHandle(forReadingAtPath: path) else { return "" }
     defer { try? fh.close() }
     guard let data = try? fh.read(upToCount: 512 << 10), let s = String(data: data, encoding: .utf8) ?? String(data: data.prefix(256 << 10), encoding: .ascii),
-          let r = s.range(of: #""entrypoint":"([^"]+)""#, options: .regularExpression) else { return "" }
-    let v = s[r].replacingOccurrences(of: #""entrypoint":""#, with: "", options: .regularExpression).replacingOccurrences(of: "\"", with: "")
-    return appName(entrypoint: v)
+          let m = s.firstMatch(of: #/"entrypoint":"([^"]+)"/#) else { return "" }
+    return appName(entrypoint: String(m.1))
 }
 
 /// "cli" is the Claude Code terminal app; "sdk-ts" is an app built on the Claude Code SDK (on this Mac, Brio).
@@ -519,9 +517,9 @@ final class Monitor {
     var sessions: [String: Session] = [:]
     private(set) var feed: [FeedItem] = []
     private(set) var gates: [Gate] = []
-    private(set) var control = ControlState()
+    private(set) var control = HeadsUp()
     /// Claude acting in the person's Chrome (see Chrome.swift).
-    var chrome = ChromeState()
+    var chrome = HeadsUp()
     /// The extension's "started debugging this browser" bar is showing.
     var chromeBar = false
     /// The Claude side panel as last read (see ChromeBar.read).
@@ -529,8 +527,7 @@ final class Monitor {
     /// Last time a Claude Code chat used a Claude in Chrome tool.
     var lastHookChrome = Date.distantPast
     /// Claude working in an app without the mouse (see AppUse.swift).
-    var appUse = AppUseState()
-    private var gateSeq = 0
+    var appUse = HeadsUp()
     private var changePending = false
     private var timer: Timer?
     private var lastTick = Date()
@@ -603,6 +600,13 @@ final class Monitor {
             || (cwd as NSString).lastPathComponent.lowercased().contains("oneshot")
     }
 
+    func session(_ sid: String) -> Session {
+        if let s = sessions[sid] { return s }
+        let s = Session(id: sid)
+        sessions[sid] = s
+        return s
+    }
+
     func ingest(_ j: [String: Any], respond: @escaping (String) -> Void) {
         if Self.isBackground(j["cwd"] as? String ?? "") {
             if sessions.removeValue(forKey: j["session_id"] as? String ?? "") != nil { changed() }
@@ -612,10 +616,8 @@ final class Monitor {
         eventCount += 1
         let ev = j["hook_event_name"] as? String ?? "?"
         let sid = j["session_id"] as? String ?? "unknown"
-        let s = sessions[sid] ?? { let n = Session(id: sid); sessions[sid] = n; return n }()
+        let s = session(sid)
         if let cwd = j["cwd"] as? String, !cwd.isEmpty, s.cwd.isEmpty || ev == "SessionStart" { s.cwd = cwd }
-        if let pm = j["permission_mode"] as? String { s.permissionMode = pm }
-        if let ef = j["effort"] as? [String: Any], let lvl = ef["level"] { s.effort = "\(lvl)" }
         if (j["agent_id"] as? String ?? "").isEmpty, let tp = j["transcript_path"] as? String, !tp.isEmpty, tp != s.transcriptPath {
             s.transcriptPath = tp
             // Start at the end: only narration from now on, not the whole history.
@@ -623,7 +625,7 @@ final class Monitor {
             s.tailBuffer = Data()
             let t = transcriptTitle(tp)
             if !t.isEmpty { s.chatTitle = t }
-            if let u = transcriptLastUsage(tp) { s.tokens = u.tokens; s.tokensModel = u.model; s.tokensAt = Date() }
+            if let n = transcriptLastUsage(tp) { s.setTokens(n) }
             let app = transcriptApp(tp)
             if !app.isEmpty { s.app = app }
         }
@@ -645,18 +647,14 @@ final class Monitor {
             push(s, nil, "START", "session", "Session \(src)", s.cwd)
 
         case "SessionEnd":
-            if control.sessionId == sid { endControl() }
-            if chrome.sessionId == sid { chrome.inflight = 0 }
-            s.inflight.removeAll()
+            endTurn(s)
             s.endAll("chat closed")
             s.setPhase(.ended)
             s.endedAt = Date()
             push(s, nil, "END", "session", "Session ended", j["reason"] as? String ?? "")
 
         case "UserPromptSubmit":
-            if control.sessionId == sid { endControl() }
-            if chrome.sessionId == sid { chrome.inflight = 0 }
-            s.inflight.removeAll()
+            endTurn(s)
             let said = promptText(j["prompt"] as? String ?? "")
             s.lastPrompt = oneLine(said.isEmpty ? (j["prompt"] as? String ?? "") : said, 400)
             s.lastPromptAt = Date()
@@ -696,9 +694,7 @@ final class Monitor {
             push(s, nil, "NOTE", type.isEmpty ? "note" : type, "Notification", msg)
 
         case "Stop":
-            if control.sessionId == sid { endControl() }
-            if chrome.sessionId == sid { chrome.inflight = 0 }
-            s.inflight.removeAll()
+            endTurn(s)
             s.lastMessage = oneLine(j["last_assistant_message"] as? String ?? "", 280)
             s.waitReason = ""
             s.setPhase(.done)
@@ -715,10 +711,7 @@ final class Monitor {
             sound("Glass")
 
         case "StopFailure":
-            if control.sessionId == sid { endControl() }
-            if chrome.sessionId == sid { chrome.inflight = 0 }
-            s.inflight.removeAll()
-            s.errorCount += 1
+            endTurn(s)
             let err = j["error"] as? String ?? (j["error_type"] as? String ?? "API error")
             s.lastMessage = oneLine(err)
             s.setPhase(.error)
@@ -833,8 +826,7 @@ final class Monitor {
         let tool = j["tool_name"] as? String ?? "?"
         let tuid = j["tool_use_id"] as? String
         // The kind it had when it started (safari-control's steps file may have changed since).
-        let kind = tuid.flatMap { s.inflight[$0]?.kind } ?? ToolKind.classify(tool, input: j["tool_input"] as? [String: Any] ?? [:]).kind
-        if failed { s.errorCount += 1 }
+        let kind = tuid.flatMap { s.inflight[$0]?.kind } ?? ToolKind.screen(tool, input: j["tool_input"] as? [String: Any] ?? [:]).kind
         if let agentId, let a = s.agents[agentId] {
             if let tuid { a.inflight.removeValue(forKey: tuid) }
             a.lastEvent = Date()
@@ -875,13 +867,9 @@ final class Monitor {
             }
             push(s, nil, "TASK+", "shell", "Background command started", t.label)
         }
-        if kind == .takeover || kind == .appControl {
-            control.inflight = max(0, control.inflight - 1)
-            control.lastActivity = Date()
-            control.lastPost = Date()
-        }
+        if kind == .takeover { screenActionDone() }
         if kind == .release, control.active { endControl() }
-        if kind == .chrome { chromeActionDone() }
+        if kind == .chrome { chrome.actionDone() }
         if kind == .appControl { appActionDone() }
         if s.phase == .waiting || s.phase == .arming || !s.inflight.isEmpty || [.working, .observing, .browsing, .chrome, .operating, .control].contains(s.phase) {
             s.waitReason = ""
@@ -973,8 +961,7 @@ final class Monitor {
             beginControl(s, label, detail)
             return false
         }
-        gateSeq += 1
-        let g = Gate(id: gateSeq, sessionId: s.id, toolUseId: tuid, label: label, detail: detail,
+        let g = Gate(sessionId: s.id, toolUseId: tuid, label: label, detail: detail,
                      full: inSession ? 1.5 : max(1, settings.countdown), respond: respond)
         gates.append(g)
         s.setPhase(.arming)
@@ -986,15 +973,20 @@ final class Monitor {
 
     /// A screen action reported back (finished).
     func screenActionDone() {
-        control.inflight = max(0, control.inflight - 1)
-        control.lastActivity = Date()
+        control.actionDone()
         control.lastPost = Date()
+    }
+
+    /// The turn is over (new prompt, reply finished or failed, chat closed): none of its actions is still running.
+    private func endTurn(_ s: Session) {
+        if control.sessionId == s.id { endControl() }
+        if chrome.sessionId == s.id { chrome.inflight = 0 }
+        s.inflight.removeAll()
     }
 
     func beginControl(_ s: Session, _ label: String, _ detail: String) {
         if !control.active {
             control.active = true
-            control.since = Date()
             push(s, nil, "CONTROL", "takeover", "Claude has the screen", detail.isEmpty ? label : detail)
         }
         control.sessionId = s.id
@@ -1101,7 +1093,7 @@ final class Monitor {
 
     // MARK: helpers
 
-    private func changed() {
+    func changed() {
         sessions.values.forEach { $0.syncShown() }
         guard !changePending else { return }
         changePending = true
@@ -1111,8 +1103,6 @@ final class Monitor {
         }
     }
 
-    func notifyChanged() { changed() }
-    func onSpeakDone(_ s: Session) { speak("\(spoken(s.name)) is done.", "done") }
     func pushItem(_ item: FeedItem) {
         feed.append(item)
         if feed.count > 400 { feed.removeFirst(feed.count - 400) }
@@ -1124,10 +1114,7 @@ final class Monitor {
 
     func push(_ s: Session, _ agent: String?, _ ev: String, _ kind: String, _ label: String, _ detail: String, agentId: String? = nil, max: Int = 110, at: Date? = nil) {
         let item = FeedItem(t: at ?? Date(), sid: s.id, session: s.name, agent: agent, agentId: agentId, ev: ev, kind: kind, label: label, detail: oneLine(detail, max))
-        if replay != nil { replay!.append(item); return }
-        feed.append(item)
-        if feed.count > 400 { feed.removeFirst(feed.count - 400) }
-        onFeed?(item)
+        if replay != nil { replay!.append(item) } else { pushItem(item) }
     }
 
     private var lastSound: [String: Date] = [:]
@@ -1142,10 +1129,8 @@ final class Monitor {
         if tool.hasPrefix("mcp__") {
             let parts = tool.dropFirst(5).components(separatedBy: "__")
             var server = parts.first ?? ""
-            if server == "computer-use" { server = "computer" }
-            else if server == "claude-in-chrome" { server = "chrome" }
-            else if server == "Claude_Browser" { server = "browser" }
-            else if server.count > 18 { server = String(server.prefix(6)) }
+            server = ["computer-use": "computer", "claude-in-chrome": "chrome", "Claude_Browser": "browser"][server]
+                ?? (server.count > 18 ? String(server.prefix(6)) : server)
             return parts.count > 1 ? "\(server)·\(parts.dropFirst().joined(separator: "_"))" : server
         }
         return tool
@@ -1158,10 +1143,8 @@ final class Monitor {
         case "Bash", "PowerShell": return str("description").map { oneLine($0) } ?? "$ " + oneLine(str("command") ?? "")
         case "Edit", "Write", "MultiEdit", "Read": return base(str("file_path") ?? "")
         case "NotebookEdit": return base(str("notebook_path") ?? "")
-        case "Grep", "Glob": return oneLine(str("pattern") ?? "")
-        case "ToolSearch": return oneLine(str("query") ?? "")
+        case "Grep", "Glob", "ToolSearch", "WebSearch": return oneLine(str("pattern") ?? str("query") ?? "")
         case "WebFetch": return URL(string: str("url") ?? "")?.host ?? ""
-        case "WebSearch": return oneLine(str("query") ?? "")
         case "Agent", "Task": return oneLine(str("description") ?? str("subagent_type") ?? "")
         case "Skill": return str("skill") ?? ""
         case "AskUserQuestion":
@@ -1176,8 +1159,7 @@ final class Monitor {
                 let names = acts.compactMap { ($0["action"] as? String) ?? ($0["name"] as? String) }
                 return "\(acts.count) actions: " + oneLine(names.prefix(5).joined(separator: ", "), 70)
             }
-            var bits: [String] = []
-            for k in ["app", "app_name", "application", "name", "bundle_id"] { if let v = str(k) { bits.append(v); break } }
+            var bits = Array(["app", "app_name", "application", "name", "bundle_id"].lazy.compactMap(str).prefix(1))
             if let apps = i["apps"] as? [Any] { bits.append(apps.compactMap { ($0 as? String) ?? (($0 as? [String: Any])?["name"] as? String) }.joined(separator: ", ")) }
             if let t = str("text") { bits.append("“\(oneLine(t, 40))”") }
             if let k = str("key") ?? str("keys") { bits.append(k) }
@@ -1191,8 +1173,7 @@ final class Monitor {
                 return "\(acts.count) steps" + (sums.isEmpty ? "" : ": " + oneLine(sums.prefix(3).joined(separator: "; "), 80))
             }
         }
-        for k in ["url", "action", "query", "text", "name", "path", "title"] { if let v = str(k) { return oneLine(v) } }
-        return ""
+        return ["url", "action", "query", "text", "name", "path", "title"].lazy.compactMap(str).first.map { oneLine($0) } ?? ""
     }
 
     // MARK: narration (transcript tail)
@@ -1214,11 +1195,7 @@ final class Monitor {
                 let line = s.tailBuffer.subdata(in: s.tailBuffer.startIndex..<nl)
                 s.tailBuffer.removeSubrange(s.tailBuffer.startIndex...nl)
                 // The chat was renamed: pick up the new title.
-                if line.range(of: Data("\"customTitle\":\"".utf8)) != nil,
-                   let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                   let t = d["customTitle"] as? String, !t.trimmingCharacters(in: .whitespaces).isEmpty {
-                    s.chatTitle = oneLine(t, 80); dirty = true; continue
-                }
+                if let t = customTitle(line) { s.chatTitle = t; dirty = true; continue }
                 // A background agent or command stopped: the chat app notes it in the transcript.
                 if line.range(of: Data("<task-notification>".utf8)) != nil, line.count < 8 << 20,
                    let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
@@ -1229,7 +1206,7 @@ final class Monitor {
                 guard line.count < 4 << 20, line.range(of: Data("\"type\":\"assistant\"".utf8)) != nil,
                       let d = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                       d["isSidechain"] as? Bool != true else { continue }
-                if let u = usageTokens(d) { s.tokens = u.tokens; s.tokensModel = u.model; s.tokensAt = Date(); dirty = true }
+                if let n = usageTokens(d) { s.setTokens(n); dirty = true }
                 guard let blocks = (d["message"] as? [String: Any])?["content"] as? [[String: Any]] else { continue }
                 for b in blocks where b["type"] as? String == "text" {
                     let text = clean(b["text"] as? String ?? "")
@@ -1249,18 +1226,17 @@ final class Monitor {
     // MARK: usage (pushed by the agent-hud-usage mod)
 
     private(set) var limits: [[String: Any]] = []
-    private(set) var limitsAt: Date?
 
     func ingestUsage(_ j: [String: Any]) {
         if Self.isBackground(j["cwd"] as? String ?? "") { return }
         let sid = j["session_id"] as? String ?? "unknown"
-        let s = sessions[sid] ?? { let n = Session(id: sid); sessions[sid] = n; return n }()
+        let s = session(sid)
         if s.cwd.isEmpty, let cwd = j["cwd"] as? String { s.cwd = cwd }
         var u: [String: Any] = [:]
         for k in ["model", "context", "costUsd", "cache"] { if let v = j[k], !(v is NSNull) { u[k] = v } }
         s.usage = u
         s.usageAt = Date()
-        if let l = j["limits"] as? [[String: Any]], !l.isEmpty { limits = l; limitsAt = Date() }
+        if let l = j["limits"] as? [[String: Any]], !l.isEmpty { limits = l }
         changed()
     }
 
@@ -1285,51 +1261,34 @@ final class Monitor {
                  "background": a.background, "lastEvent": ms(a.lastEvent)]
             }
             let history: [[String: Any]] = s.history.suffix(120).map { ["t": ms($0.0), "p": $0.1.rawValue] }
-            var o: [String: Any] = [
+            let o: [String: Any] = [
                 "id": s.id, "name": s.name, "chatTitle": s.chatTitle, "cwd": s.cwd, "phase": eff.rawValue, "title": eff.title,
                 "phaseSince": ms(s.phaseSince), "started": ms(s.started), "lastEvent": ms(s.lastEvent),
-                "tool": top?.label ?? "", "detail": top?.detail ?? "", "kind": top?.kind.rawValue ?? "",
-                "inflight": s.inflight.count, "toolCount": s.toolCount, "errorCount": s.errorCount,
+                "tool": top?.label ?? "", "detail": top?.detail ?? "", "kind": top?.kind.rawValue ?? "", "toolCount": s.toolCount,
+                "lastMessage": s.lastMessage, "waitReason": s.waitReason, "kinds": s.kindCounts, "lastPromptAt": s.lastPromptAt.map(ms) ?? 0,
+                "narration": s.lastNarration, "narrationAt": s.narrationAt.map(ms) ?? 0, "usage": s.usage, "usageAt": s.usageAt.map(ms) ?? 0,
+                "waitingOn": s.waitingOn, "app": s.app, "history": history, "agents": agents, "tasks": tasks,
+                "tokens": s.tokens, "tokensAt": s.tokensAt.map(ms) ?? 0,
             ]
-            o.merge([
-                "lastPrompt": s.lastPrompt, "lastMessage": s.lastMessage, "waitReason": s.waitReason,
-                "mode": s.permissionMode, "kinds": s.kindCounts, "effort": s.effort,
-                "transcript": (s.transcriptPath as NSString).lastPathComponent, "lastPromptAt": s.lastPromptAt.map(ms) ?? 0,
-                "narration": s.lastNarration, "narrationAt": s.narrationAt.map(ms) ?? 0,
-                "usage": s.usage, "usageAt": s.usageAt.map(ms) ?? 0,
-            ] as [String: Any]) { $1 }
-            o.merge([
-                "basePhase": s.phase.rawValue, "waitingOn": s.waitingOn, "app": s.app,
-                "runningAgents": s.runningAgents.count, "runningTasks": s.runningTasks.count,
-                "history": history, "agents": agents, "tasks": tasks,
-            ] as [String: Any]) { $1 }
             sess.append(o)
-            sess[sess.count - 1]["tokens"] = s.tokens
-            sess[sess.count - 1]["tokensModel"] = s.tokensModel
-            sess[sess.count - 1]["tokensAt"] = s.tokensAt.map(ms) ?? 0
         }
         var gate: Any = NSNull()
         if let g = gates.first {
-            gate = ["id": g.id, "session": sessions[g.sessionId]?.name ?? "", "label": g.label, "detail": g.detail,
-                    "remaining": g.remaining, "full": g.full, "userBusy": g.userBusy, "waited": now.timeIntervalSince(g.started), "queued": gates.count - 1]
+            gate = ["session": sessions[g.sessionId]?.name ?? "", "label": g.label, "detail": g.detail,
+                    "remaining": g.remaining, "full": g.full, "userBusy": g.userBusy, "waited": now.timeIntervalSince(g.started)]
         }
-        let gp = globalPhase
-        let rc = runningCounts
         return [
-            "now": ms(now), "phase": gp.rawValue, "title": globalTitle, "events": eventCount,
-            "runningAgents": rc.agents, "runningTasks": rc.tasks,
-            "control": ["active": control.active, "executing": control.inflight > 0, "since": control.since.map(ms) ?? 0,
+            "now": ms(now), "phase": globalPhase.rawValue, "title": globalTitle, "events": eventCount,
+            "control": ["active": control.active, "executing": control.inflight > 0,
                         "lastActivity": ms(control.lastActivity), "label": control.label, "detail": control.detail,
-                        "session": control.sessionId.flatMap { sessions[$0]?.name } ?? "",
+                        "session": sessions[control.sessionId ?? ""]?.name ?? "",
                         "returnedAt": control.returnedAt.map(ms) ?? 0, "hold": settings.holdSeconds],
             "gate": gate,
             "chrome": chromeSnapshot,
             "app": appSnapshot,
-            "limits": limits, "limitsAt": limitsAt.map(ms) ?? 0,
+            "limits": limits,
             "settings": ["gate": settings.gateEnabled, "countdown": settings.countdown, "sounds": settings.sounds,
-                         "overlay": settings.overlay, "toasts": settings.toasts, "pinned": settings.pinned,
-                         "chromeWatch": settings.chromeWatch, "chromeLead": settings.chromeLead,
-                         "appWarn": settings.appWarn, "appLead": settings.appLead],
+                         "overlay": settings.overlay, "toasts": settings.toasts, "pinned": settings.pinned],
             "sessions": sess,
         ]
     }

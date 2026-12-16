@@ -3,7 +3,7 @@ import WebKit
 
 let PORT: UInt16 = 47823
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let monitor = Monitor()
     let server = HTTPServer(port: PORT)
     let overlay = OverlayController()
@@ -14,7 +14,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
     var webRoot: URL!
     var prevPhases: [String: Phase] = [:]
     var toastExpiry: [String: Date] = [:]
-    var lastSnapshotJSON = ""
     var pinMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -68,17 +67,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
     func route(_ req: HTTPRequest, _ c: HTTPClient) {
         let host = req.headers["host"] ?? ""
         guard host == "127.0.0.1:\(PORT)" || host == "localhost:\(PORT)" else { c.respond(403, text: "bad host"); return }
+        if req.method == "POST", req.headers["x-agenthud"] == nil { c.respond(403, text: "missing header"); return }
         switch (req.method, req.path) {
         case ("POST", "/hook"):
-            guard req.headers["x-agenthud"] != nil else { c.respond(403, text: "missing header"); return }
             guard let j = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else { c.respond(200, text: ""); return }
             monitor.ingest(j) { body in c.respond(200, "application/json", Data(body.utf8)) }
         case ("POST", "/usage"):
-            guard req.headers["x-agenthud"] != nil else { c.respond(403, text: "missing header"); return }
             if let j = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] { monitor.ingestUsage(j) }
             c.respond(204)
         case ("POST", "/control"):
-            guard req.headers["x-agenthud"] != nil else { c.respond(403, text: "missing header"); return }
             let j = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
             control(j["action"] as? String ?? "", j["value"])
             c.respond(200, "application/json", json(fullSnapshot()))
@@ -156,8 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
     // MARK: refresh → overlay, menu bar, HUD
 
     func refresh() {
-        let snap = fullSnapshot()
-        if let s = String(data: json(snap), encoding: .utf8) { streams.forEach { $0.sendEvent("snapshot", s) } }
+        broadcast("snapshot", fullSnapshot())
         updateOverlay()
         updateStatusItem()
     }
@@ -182,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         if on, let r = c.returnedAt, Date().timeIntervalSince(r) < 3 { if m.returnedAt != r { m.returnedAt = r } }
         let ch = monitor.chrome
         m.chromeActive = ch.active && on
-        m.chromeArming = ch.armingUntil.map { $0 > Date() } ?? false
+        m.chromeArming = ch.arming
         m.chromeTitle = monitor.chromeTitle
         m.chromeExecuting = ch.inflight > 0 || ch.sessionId == Monitor.chromeSid
         m.chromeLabel = ch.detail.isEmpty ? ch.label : ch.detail
@@ -190,16 +186,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         if on, let r = ch.returnedAt, Date().timeIntervalSince(r) < 3 { if m.chromeReturnedAt != r { m.chromeReturnedAt = r } }
         // Light only the display(s) showing that app (Safari on display 2 → display 2), looked up while it's in use.
         if ch.active && on {
-            let d = AppDisplays.of(app: "Google Chrome", bundleIds: ChromeBar.bundleIds)
+            let d = AppDisplays.of(app: "Google Chrome")
             if d != m.chromeDisplays { m.chromeDisplays = d }
         }
         let au = monitor.appUse
         if au.active && on {
-            let d = AppDisplays.of(app: au.app, bundleIds: au.app == "Safari" ? ["com.apple.Safari"] : [])
+            let d = AppDisplays.of(app: au.app)
             if d != m.appDisplays { m.appDisplays = d }
         }
         m.appActive = au.active && on
-        m.appArming = au.armingUntil.map { $0 > Date() } ?? false
+        m.appArming = au.arming
         m.appTitle = monitor.appTitle
         m.appExecuting = au.inflight > 0
         m.appLabel = au.detail.isEmpty ? au.label : au.detail
@@ -259,32 +255,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         menu.addItem(.separator())
         menu.addItem(item("Open HUD", #selector(openHUD), key: "h"))
         menu.addItem(item("Open HUD in Browser", #selector(openInBrowser)))
-        menu.addItem(item("Keep HUD Always on Top", #selector(togglePinned), on: s.pinned))
+        menu.addItem(item("Keep HUD Always on Top", "pinned", on: s.pinned))
         menu.addItem(.separator())
-        menu.addItem(item("Warn Before Claude Takes the Screen", #selector(toggleGate), on: s.gateEnabled))
+        menu.addItem(item("Warn Before Claude Takes the Screen", "gate", on: s.gateEnabled))
         let cd = NSMenu()
-        for v in [2.0, 3.0, 5.0, 8.0] {
-            let i = item("\(Int(v)) seconds", #selector(setCountdown(_:)), on: s.countdown == v); i.tag = Int(v); cd.addItem(i)
-        }
+        for v in [2.0, 3.0, 5.0, 8.0] { cd.addItem(item("\(Int(v)) seconds", "countdown", v, on: s.countdown == v)) }
         let cdi = NSMenuItem(title: "Countdown", action: nil, keyEquivalent: ""); cdi.submenu = cd; menu.addItem(cdi)
-        menu.addItem(item("Screen-Edge Glow", #selector(toggleOverlay), on: s.overlay))
-        menu.addItem(item("Pop-up Alerts", #selector(toggleToasts), on: s.toasts))
-        menu.addItem(item("Sounds", #selector(toggleSounds), on: s.sounds))
-        menu.addItem(item("Voice" + (voice.engine == "kokoro" ? " (Kokoro)" : voice.engine == "starting" ? " (starting…)" : " (system)"), #selector(toggleVoice), on: voice.enabled))
-        if monitor.control.active { menu.addItem(item("Mark Screen as Mine Again", #selector(releaseControl))) }
+        menu.addItem(item("Screen-Edge Glow", "overlay", on: s.overlay))
+        menu.addItem(item("Pop-up Alerts", "toasts", on: s.toasts))
+        menu.addItem(item("Sounds", "sounds", on: s.sounds))
+        menu.addItem(item("Voice" + (voice.engine == "kokoro" ? " (Kokoro)" : voice.engine == "starting" ? " (starting…)" : " (system)"), "voice", on: voice.enabled))
+        if monitor.control.active { menu.addItem(item("Mark Screen as Mine Again", "release")) }
         menu.addItem(.separator())
-        menu.addItem(item("Watch Claude in Chrome", #selector(toggleChromeWatch), on: s.chromeWatch))
-        if s.chromeWatch && !ChromeBar.trusted {
-            menu.addItem(item("   Allow Accessibility (to see the Chrome side panel)…", #selector(askChromeAccess)))
-        }
-        menu.addItem(item("Pause Before Claude Starts Using Chrome", #selector(toggleChromeLead), on: s.chromeLead > 0))
-        if monitor.chrome.active { menu.addItem(item("Mark Chrome as Mine Again", #selector(releaseChrome))) }
+        menu.addItem(item("Watch Claude in Chrome", "chromeWatch", on: s.chromeWatch))
+        if s.chromeWatch && !ChromeBar.trusted { menu.addItem(item("   Allow Accessibility (to see the Chrome side panel)…", "chromeAccess")) }
+        menu.addItem(item("Pause Before Claude Starts Using Chrome", "chromeLead", s.chromeLead > 0 ? 0.0 : 1.5, on: s.chromeLead > 0))
+        if monitor.chrome.active { menu.addItem(item("Mark Chrome as Mine Again", "chromeRelease")) }
         menu.addItem(.separator())
-        menu.addItem(item("Warn When Claude Uses an App (Safari, scripts)", #selector(toggleAppWarn), on: s.appWarn))
-        menu.addItem(item("Pause Before Claude Starts Using an App", #selector(toggleAppLead), on: s.appLead > 0))
-        if monitor.appUse.active {
-            menu.addItem(item("Mark \(monitor.appUse.app.isEmpty ? "the App" : monitor.appUse.app) as Mine Again", #selector(releaseApp)))
-        }
+        menu.addItem(item("Warn When Claude Uses an App (Safari, Fusion, scripts)", "appWarn", on: s.appWarn))
+        menu.addItem(item("Pause Before Claude Starts Using an App", "appLead", s.appLead > 0 ? 0.0 : 1.5, on: s.appLead > 0))
+        if monitor.appUse.active { menu.addItem(item("Mark \(monitor.appUse.app.isEmpty ? "the App" : monitor.appUse.app) as Mine Again", "appRelease")) }
         menu.addItem(.separator())
         menu.addItem(item("Quit AgentHUD", #selector(quit), key: "q"))
     }
@@ -296,21 +286,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         return i
     }
 
+    /// A menu item that sends a control action (the same ones the HUD page posts to /control).
+    func item(_ title: String, _ action: String, _ value: Any? = nil, on: Bool? = nil) -> NSMenuItem {
+        let i = item(title, #selector(menuAction(_:)), on: on)
+        i.representedObject = value.map { [action, $0] } ?? [action]
+        return i
+    }
+
+    @objc func menuAction(_ i: NSMenuItem) {
+        guard let a = i.representedObject as? [Any], let action = a.first as? String else { return }
+        control(action, a.count > 1 ? a[1] : nil)
+    }
+
     @objc func openHUD() { showHUD() }
     @objc func openInBrowser() { NSWorkspace.shared.open(URL(string: "http://127.0.0.1:\(PORT)/")!) }
-    @objc func toggleGate() { control("gate", nil) }
-    @objc func toggleOverlay() { control("overlay", nil) }
-    @objc func toggleToasts() { control("toasts", nil) }
-    @objc func toggleSounds() { control("sounds", nil) }
-    @objc func togglePinned() { control("pinned", nil) }
-    @objc func toggleVoice() { control("voice", nil) }
-    @objc func toggleChromeWatch() { control("chromeWatch", nil) }
-    @objc func askChromeAccess() { control("chromeAccess", nil) }
-    @objc func toggleAppWarn() { control("appWarn", nil) }
-    @objc func toggleAppLead() { control("appLead", monitor.settings.appLead > 0 ? 0.0 : 1.5) }
-    @objc func releaseApp() { control("appRelease", nil) }
-    @objc func toggleChromeLead() { control("chromeLead", monitor.settings.chromeLead > 0 ? 0.0 : 1.5) }
-    @objc func releaseChrome() { control("chromeRelease", nil) }
 
     /// Floating level keeps the HUD above normal windows; it also follows you across Spaces and full-screen apps.
     func applyPinned() {
@@ -320,8 +309,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         w.collectionBehavior = on ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.fullScreenPrimary]
         pinMenuItem?.state = on ? .on : .off
     }
-    @objc func releaseControl() { control("release", nil) }
-    @objc func setCountdown(_ i: NSMenuItem) { control("countdown", Double(i.tag)) }
     @objc func quit() { NSApp.terminate(nil) }
 
     func updateStatusItem() {
@@ -364,7 +351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
         winMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         winMenu.addItem(withTitle: "Toggle Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         winMenu.addItem(.separator())
-        let pin = item("Always on Top", #selector(togglePinned), key: "t", on: monitor.settings.pinned)
+        let pin = item("Always on Top", "pinned", on: monitor.settings.pinned); pin.keyEquivalent = "t"
         pin.keyEquivalentModifierMask = [.command, .shift]
         winMenu.addItem(pin)
         pinMenuItem = pin
@@ -380,7 +367,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WKUIDe
             cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
             let web = WKWebView(frame: .zero, configuration: cfg)
             web.setValue(false, forKey: "drawsBackground")
-            web.uiDelegate = self
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1500, height: 940),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
@@ -437,7 +423,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--selftest") {
 /// `AgentHUD --where <App>`: which displays the app's windows are on (what the app heads-up would light).
 if let i = CommandLine.arguments.firstIndex(of: "--where"), i + 1 < CommandLine.arguments.count {
     let app = CommandLine.arguments[i + 1]
-    let found = AppDisplays.of(app: app, bundleIds: app == "Safari" ? ["com.apple.Safari"] : app == "Google Chrome" ? ChromeBar.bundleIds : [])
+    let found = AppDisplays.of(app: app)
     for s in NSScreen.screens {
         let id = AppDisplays.id(of: s)
         print("display \(id) \"\(s.localizedName)\" \(Int(s.frame.width))x\(Int(s.frame.height)) at \(Int(s.frame.minX)),\(Int(s.frame.minY))"

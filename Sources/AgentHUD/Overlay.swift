@@ -79,11 +79,18 @@ struct OverlayRootView: View {
                     let control = showsBanners && m.controlActive && !m.gateActive
                     let chrome = pillHere(m.chromeDisplays) && m.chromeActive && !m.gateActive
                     if control { controlPill(t) }
-                    if showsBanners, let r = m.returnedAt, Date().timeIntervalSince(r) < 2.4 { returnedPill(r) }
-                    if chrome { chromePill(t).padding(.top, control ? 8 : 0) }
-                    else if pillHere(m.chromeDisplays), let r = m.chromeReturnedAt, Date().timeIntervalSince(r) < 2.4 { chromeReturnedPill(r) }
-                    if pillHere(m.appDisplays) && m.appActive && !m.gateActive { appPill(t).padding(.top, control || chrome ? 8 : 0) }
-                    else if pillHere(m.appDisplays), let r = m.appReturnedAt, Date().timeIntervalSince(r) < 2.4 { appReturnedPill(r) }
+                    if showsBanners, let r = m.returnedAt, Date().timeIntervalSince(r) < 2.4 { returnedPill(r, "hand.raised.fill", "SCREEN IS YOURS") }
+                    if chrome {
+                        usePill(t, "globe", arming: m.chromeArming, executing: m.chromeExecuting, color: HUDColor.violet,
+                                m.chromeTitle.isEmpty ? (m.chromeArming ? "CLAUDE IS ABOUT TO USE CHROME" : "CLAUDE IS USING CHROME") : m.chromeTitle,
+                                [m.chromeSource, m.chromeLabel]).padding(.top, control ? 8 : 0)
+                    } else if pillHere(m.chromeDisplays), let r = m.chromeReturnedAt, Date().timeIntervalSince(r) < 2.4 { returnedPill(r, "globe", "CHROME IS YOURS") }
+                    if pillHere(m.appDisplays) && m.appActive && !m.gateActive {
+                        usePill(t, "macwindow", arming: m.appArming, executing: m.appExecuting, color: HUDColor.cyan, m.appTitle,
+                                ["hands off", m.appSource, m.appLabel]).padding(.top, control || chrome ? 8 : 0)
+                    } else if pillHere(m.appDisplays), let r = m.appReturnedAt, Date().timeIntervalSince(r) < 2.4 {
+                        returnedPill(r, "macwindow", "\(m.appReturnedName.isEmpty ? "YOUR APP" : m.appReturnedName.uppercased()) IS YOURS")
+                    }
                     Spacer()
                 }
                 .padding(.top, 34)
@@ -147,15 +154,15 @@ struct OverlayRootView: View {
         .background(HUDPlate(color: HUDColor.red))
     }
 
-    func chromePill(_ t: Double) -> some View {
-        let c = m.chromeArming ? HUDColor.amber : HUDColor.violet
+    /// Claude using Chrome or another app: icon, title, and what it's doing; amber while it's about to start.
+    func usePill(_ t: Double, _ icon: String, arming: Bool, executing: Bool, color base: Color, _ title: String, _ detail: [String]) -> some View {
+        let c = arming ? HUDColor.amber : base
         return HStack(spacing: 10) {
-            Image(systemName: "globe").font(.system(size: 14, weight: .bold)).foregroundStyle(c)
-                .opacity(m.chromeExecuting || m.chromeArming ? 0.75 + 0.25 * sin(t * 8) : 1)
+            Image(systemName: icon).font(.system(size: 14, weight: .bold)).foregroundStyle(c)
+                .opacity(executing || arming ? 0.75 + 0.25 * sin(t * 8) : 1)
                 .shadow(color: c, radius: 6)
-            Text(m.chromeTitle.isEmpty ? (m.chromeArming ? "CLAUDE IS ABOUT TO USE CHROME" : "CLAUDE IS USING CHROME") : m.chromeTitle)
-                .font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
-            Text([m.chromeSource, m.chromeLabel].filter { !$0.isEmpty }.joined(separator: " · "))
+            Text(title).font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
+            Text(detail.filter { !$0.isEmpty }.joined(separator: " · "))
                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.7)).lineLimit(1)
         }
@@ -165,53 +172,12 @@ struct OverlayRootView: View {
         .frame(maxWidth: 760)
     }
 
-    func appPill(_ t: Double) -> some View {
-        let c = m.appArming ? HUDColor.amber : HUDColor.cyan
-        return HStack(spacing: 10) {
-            Image(systemName: "macwindow").font(.system(size: 14, weight: .bold)).foregroundStyle(c)
-                .opacity(m.appExecuting || m.appArming ? 0.75 + 0.25 * sin(t * 8) : 1)
-                .shadow(color: c, radius: 6)
-            Text(m.appTitle).font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
-            Text((["hands off"] + [m.appSource, m.appLabel].filter { !$0.isEmpty }).joined(separator: " · "))
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.7)).lineLimit(1)
-        }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 18).padding(.vertical, 9)
-        .background(HUDPlate(color: c))
-        .frame(maxWidth: 760)
-    }
-
-    func appReturnedPill(_ r: Date) -> some View {
+    /// "… IS YOURS" after Claude lets go, fading out.
+    func returnedPill(_ r: Date, _ icon: String, _ text: String) -> some View {
         let a = Date().timeIntervalSince(r)
         return HStack(spacing: 10) {
-            Image(systemName: "macwindow")
-            Text("\(m.appReturnedName.isEmpty ? "YOUR APP" : m.appReturnedName.uppercased()) IS YOURS")
-                .font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
-        }
-        .foregroundStyle(HUDColor.green)
-        .padding(.horizontal, 18).padding(.vertical, 9)
-        .background(HUDPlate(color: HUDColor.green))
-        .opacity(a < 1.8 ? 1 : max(0, 1 - (a - 1.8) / 0.6))
-    }
-
-    func chromeReturnedPill(_ r: Date) -> some View {
-        let a = Date().timeIntervalSince(r)
-        return HStack(spacing: 10) {
-            Image(systemName: "globe")
-            Text("CHROME IS YOURS").font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
-        }
-        .foregroundStyle(HUDColor.green)
-        .padding(.horizontal, 18).padding(.vertical, 9)
-        .background(HUDPlate(color: HUDColor.green))
-        .opacity(a < 1.8 ? 1 : max(0, 1 - (a - 1.8) / 0.6))
-    }
-
-    func returnedPill(_ r: Date) -> some View {
-        let a = Date().timeIntervalSince(r)
-        return HStack(spacing: 10) {
-            Image(systemName: "hand.raised.fill")
-            Text("SCREEN IS YOURS").font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
+            Image(systemName: icon)
+            Text(text).font(.system(size: 13, weight: .heavy, design: .monospaced)).tracking(2)
         }
         .foregroundStyle(HUDColor.green)
         .padding(.horizontal, 18).padding(.vertical, 9)
@@ -320,20 +286,8 @@ struct GatePanelView: View {
                     Text("\(m.gateSession) · \(m.gateLabel)\(m.gateDetail.isEmpty ? "" : " · " + m.gateDetail)")
                         .font(.system(size: 11, design: .monospaced)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
                     HStack(spacing: 10) {
-                        Button(action: onGo) {
-                            Text("GO NOW").font(.system(size: 12, weight: .heavy, design: .monospaced)).tracking(1.5)
-                                .padding(.horizontal, 16).padding(.vertical, 7)
-                                .background(CutCorner(cut: 6).fill(HUDColor.cyan.opacity(0.18)))
-                                .overlay(CutCorner(cut: 6).stroke(HUDColor.cyan, lineWidth: 1))
-                                .foregroundStyle(HUDColor.cyan)
-                        }.buttonStyle(.plain)
-                        Button(action: onBlock) {
-                            Text("BLOCK").font(.system(size: 12, weight: .heavy, design: .monospaced)).tracking(1.5)
-                                .padding(.horizontal, 16).padding(.vertical, 7)
-                                .background(CutCorner(cut: 6).fill(HUDColor.red.opacity(0.18)))
-                                .overlay(CutCorner(cut: 6).stroke(HUDColor.red, lineWidth: 1))
-                                .foregroundStyle(HUDColor.red)
-                        }.buttonStyle(.plain)
+                        button("GO NOW", HUDColor.cyan, onGo)
+                        button("BLOCK", HUDColor.red, onBlock)
                         Spacer()
                         Text("auto-block in \(max(0, 30 - Int(m.gateWaited)))s")
                             .font(.system(size: 10, design: .monospaced)).foregroundStyle(.white.opacity(0.4))
@@ -346,6 +300,16 @@ struct GatePanelView: View {
             .frame(width: 640, height: 160)
             .background(HUDPlate(color: c))
         }
+    }
+
+    func button(_ title: String, _ c: Color, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 12, weight: .heavy, design: .monospaced)).tracking(1.5)
+                .padding(.horizontal, 16).padding(.vertical, 7)
+                .background(CutCorner(cut: 6).fill(c.opacity(0.18)))
+                .overlay(CutCorner(cut: 6).stroke(c, lineWidth: 1))
+                .foregroundStyle(c)
+        }.buttonStyle(.plain)
     }
 }
 
