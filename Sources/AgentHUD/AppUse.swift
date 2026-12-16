@@ -180,6 +180,7 @@ enum ScreenScan {
             return h
         }
         if has(t, #"\bcliclick\b"#) || keysOrClicks(t) { return ScreenHit(kind: .takeover, note: "\(name): mouse/keys", script: true) }
+        if Fusion.drives(t) { return ScreenHit(kind: .appControl, note: "\(name) drives Fusion", app: Fusion.app, script: true) }
         var found: [String] = []
         var touches = false
         if t.contains("safari-control") { found.append("Safari") }
@@ -260,12 +261,12 @@ enum ScreenScan {
                     if w[i] == "-m" { i = w.count; break }
                     i += 1
                 }
-                if i < w.count, let p = resolve(w[i], dir) { take(scriptFile(p)) }
+                if i < w.count, let p = resolve(w[i], dir) { take(Fusion.filter(scriptFile(p), args: w[(i + 1)...])) }
                 continue
             }
             // A script run directly: ./push.sh, /path/tool.py
             let ext = (head as NSString).pathExtension.lowercased()
-            if scriptExts.contains(ext) || head.hasPrefix("./"), let p = resolve(head, dir) { take(scriptFile(p)) }
+            if scriptExts.contains(ext) || head.hasPrefix("./"), let p = resolve(head, dir) { take(Fusion.filter(scriptFile(p), args: w.dropFirst())) }
         }
         return best
     }
@@ -370,5 +371,59 @@ extension Monitor {
          "since": appUse.since.map(ms) ?? 0, "lastActivity": ms(appUse.lastActivity), "label": appUse.label, "detail": appUse.detail,
          "session": appUse.sessionId.flatMap { sessions[$0]?.name } ?? "",
          "returnedAt": appUse.returnedAt.map(ms) ?? 0, "returnedApp": appUse.returnedApp, "warn": settings.appWarn]
+    }
+}
+
+/// Claude working in Autodesk Fusion through its MCP server (127.0.0.1:27182): the fusion_mcp_* tools (the prefix
+/// depends on the client, e.g. mcp__Autodesk_Fusion__fusion_mcp_execute) and scripts that call the server directly
+/// (fusion_mcp_bridge.py, pipeline/job scripts). Fusion runs those on its own main thread, so the person's clicks
+/// and the script fight over the open design: heads-up like any other app. API-doc lookups don't touch Fusion.
+enum Fusion {
+    /// The name macOS gives the running app (matches its windows for the per-display heads-up).
+    static let app = "Autodesk Fusion"
+    static let marker = "__fusion_mcp_"
+    /// fusion_mcp_read queries that only read docs or account data, not the open design.
+    static let quietReads: Set<String> = ["apiDocumentation", "licensing", "projects"]
+
+    /// "execute", "read", "update" … for a Fusion MCP tool, nil for anything else.
+    static func op(_ tool: String) -> String? {
+        guard tool.hasPrefix("mcp__"), let r = tool.range(of: marker, options: .backwards) else { return nil }
+        return String(tool[r.upperBound...])
+    }
+
+    static func screen(_ op: String, _ input: [String: Any]) -> ScreenHit {
+        let q = input["queryType"] as? String ?? ""
+        if op == "read", quietReads.contains(q) { return ScreenHit(kind: .mcp, note: q) }
+        // A script can run for minutes with no other hook event: give it the long limit, not the 90 s for a click.
+        return ScreenHit(kind: .appControl, note: note(op, input), app: app, script: op == "execute")
+    }
+
+    static func note(_ op: String, _ i: [String: Any]) -> String {
+        let obj = i["object"] as? [String: Any] ?? [:]
+        switch op {
+        case "execute":
+            let ft = i["featureType"] as? String ?? "script"
+            let ro = (obj["readOnly"] as? Bool ?? i["readOnly"] as? Bool) == true
+            let what = ft == "script" ? "Fusion script" : "Fusion \(ft)" + ((obj["operation"] as? String).map { " \($0)" } ?? "")
+            return what + (ro ? " (read-only)" : "")
+        case "read":
+            let q = i["queryType"] as? String ?? "query"
+            return "Fusion \(q)" + ((i["operation"] as? String).map { " \($0)" } ?? "")
+        case "update": return "Fusion " + (i["operation"] as? String ?? (i["updateType"] as? String) ?? "update")
+        default: return "Fusion \(op)"
+        }
+    }
+
+    /// A script's text talks to the Fusion MCP server.
+    static func drives(_ t: String) -> Bool {
+        t.range(of: #"(127\.0\.0\.1|localhost):27182"#, options: .regularExpression) != nil
+            || t.contains("fusion_mcp_execute") || t.contains("fusion_mcp_bridge.py")
+    }
+
+    /// The bridge's `read '{"queryType":"apiDocumentation",…}'` only looks up docs: not using Fusion.
+    static func filter(_ h: ScreenHit?, args: ArraySlice<String>) -> ScreenHit? {
+        guard let h, h.app == app, args.first == "read" else { return h }
+        let rest = args.dropFirst().joined(separator: " ")
+        return quietReads.contains(where: { rest.contains("\"\($0)\"") }) ? nil : h
     }
 }

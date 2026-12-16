@@ -69,6 +69,7 @@ enum ToolKind: String {
         }
         if name.hasPrefix(chromePrefix) { return chromeKind(name, [:]) }
         if name.hasPrefix("mcp__Claude_Browser__") { return .browser }
+        if Fusion.op(name) != nil { return .appControl }
         switch name {
         case "Bash", "BashOutput", "KillShell", "Monitor", "PowerShell", "TaskStop": return .shell
         case "Edit", "Write", "MultiEdit", "NotebookEdit": return .edit
@@ -107,6 +108,7 @@ enum ToolKind: String {
     /// classify(_:input:) with the app it works in and whether a whole script drives it.
     static func screen(_ name: String, input: [String: Any], cwd: String? = nil) -> ScreenHit {
         if name.hasPrefix(chromePrefix) { return ScreenHit(kind: chromeKind(name, input), note: "") }
+        if let op = Fusion.op(name) { return Fusion.screen(op, input) }
         let k = classify(name)
         if k == .appControl {
             // Claude Code's own app tools (app_click, app_type …): the app they name, when they do.

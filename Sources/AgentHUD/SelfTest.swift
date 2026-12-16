@@ -303,6 +303,38 @@ enum SelfTest {
             print("SKIP  app heads-up test (switched off in settings)")
         }
 
+        // Autodesk Fusion through its MCP server: the fusion_mcp_* tools and scripts that call 127.0.0.1:27182.
+        let fx = "mcp__Autodesk_Fusion__fusion_mcp_"
+        let fe = ToolKind.screen(fx + "execute", input: ["featureType": "script", "object": ["script": "def run(_): pass"]])
+        check(fe.kind == .appControl && fe.app == Fusion.app && fe.script, "Fusion execute = using Fusion (\(fe.note))")
+        check(ToolKind.screen("mcp__fusion__fusion_mcp_update", input: ["operation": "undo"]).app == Fusion.app, "Fusion undo, other prefix = using Fusion")
+        check(ToolKind.screen(fx + "read", input: ["queryType": "screenshot"]).kind == .appControl, "Fusion screenshot = using Fusion")
+        check(ToolKind.screen(fx + "read", input: ["queryType": "apiDocumentation", "searchPattern": "x"]).kind == .mcp, "Fusion API docs lookup = not using Fusion")
+        check(ToolKind.classify("mcp__other__fusion_notes", input: [:]).kind == .mcp, "other MCP tools stay MCP")
+        fm.createFile(atPath: wm + "/fusion_mcp_bridge.py", contents: Data("""
+            URL = "http://127.0.0.1:27182/mcp"
+            def call(name, args): pass
+            """.utf8))
+        fm.createFile(atPath: wm + "/run_pipeline.sh", contents: Data("python3 -I scripts/fusion_mcp_bridge.py exec export.py\n".utf8))
+        let br = ToolKind.screen("Bash", input: ["command": "cd \"\(wm)\" && python3 -I fusion_mcp_bridge.py exec build.py"])
+        check(br.kind == .appControl && br.app == Fusion.app && br.script, "bridge exec = using Fusion (\(br.note))")
+        check(ToolKind.classify("Bash", input: ["command": "python3 -I \"\(wm)/fusion_mcp_bridge.py\" read '{\"queryType\":\"apiDocumentation\",\"searchPattern\":\"^addTangent$\"}'"]).kind == .shell,
+              "bridge docs lookup = not using Fusion")
+        check(ToolKind.screen("Bash", input: ["command": "\"\(wm)/run_pipeline.sh\""]).app == Fusion.app, "pipeline that calls the bridge = using Fusion")
+        if m.settings.appWarn {
+            ev(m, "UserPromptSubmit", "chat-6", ["prompt": "add a fillet"])
+            ev(m, "PreToolUse", "chat-6", ["tool_name": fx + "execute", "tool_use_id": "f1",
+                                           "tool_input": ["featureType": "script", "object": ["script": "def run(_): pass"]]])
+            m.appUse.armingUntil = nil
+            check(m.appUse.active && m.appTitle == "CLAUDE IS USING AUTODESK FUSION", "Fusion MCP call starts the heads-up: \(m.appTitle)")
+            _ = m.appUseTick(Date().addingTimeInterval(200))
+            check(m.appUse.active, "still Fusion's while a long script runs")
+            ev(m, "PostToolUse", "chat-6", ["tool_name": fx + "execute", "tool_use_id": "f1"])
+            ev(m, "Stop", "chat-6", ["last_assistant_message": "Done."])
+            _ = m.appUseTick(Date())
+            check(!m.appUse.active && m.appUse.returnedApp == Fusion.app, "reply finished = Fusion is yours again")
+        }
+
         print("\(count - failures)/\(count) passed")
         try? fm.removeItem(atPath: root)
         return failures == 0 ? 0 : 1

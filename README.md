@@ -68,6 +68,10 @@ action. Menu: *Warn When Claude Uses an App*, *Pause Before Claude Starts Using 
 With several displays, the app (and Chrome) heads-up lights only the display(s) showing that app's windows, and its pill
 moves there too; if no window is found (minimised, another Space) every display lights up. `AgentHUD --where Safari`
 shows which display that is. The red screen-takeover warning still covers every display.
+**Autodesk Fusion** counts too: the Fusion MCP tools (`…__fusion_mcp_execute` / `_read` / `_update`, whatever the
+client's prefix) and scripts that call its server on `127.0.0.1:27182` (`fusion_mcp_bridge.py`, pipelines and job
+scripts that use it) show **CLAUDE IS USING AUTODESK FUSION**, and a long Fusion script keeps the warning up while it
+runs. API-documentation, licensing and project-list lookups don't touch the open design and don't warn.
 `AgentHUD --classify "<command>" [folder]` prints what the guard makes of a command, handy when a warning seems missing.
 The overlay is excluded from screen capture, so Claude's screenshots don't see it.
 
